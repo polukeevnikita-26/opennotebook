@@ -82,7 +82,7 @@ class OllamaClient:
             raise SourceError("model_output_invalid", "The local model did not return valid structured claims.") from exc
 
 
-def _evidence_prompt(question: str, hits: list[SearchHit]) -> tuple[str, dict[str, SearchHit]]:
+def _evidence_prompt(question: str, hits: list[SearchHit], max_bytes: int = _INPUT_BYTES) -> tuple[str, dict[str, SearchHit]]:
     entries = []
     selected = {}
 
@@ -94,11 +94,11 @@ def _evidence_prompt(question: str, hits: list[SearchHit]) -> tuple[str, dict[st
         excerpt = hit.excerpt
         entry = {"id": evidence_id, "text": excerpt}
         prompt = encode(entries + [entry])
-        if len(prompt.encode("utf-8")) > _INPUT_BYTES:
+        if len(prompt.encode("utf-8")) > max_bytes:
             if entries:
                 continue
             entry["text"] = excerpt.encode("utf-8")[:250].decode("utf-8", errors="ignore")
-            if len(encode([entry]).encode("utf-8")) > _INPUT_BYTES:
+            if len(encode([entry]).encode("utf-8")) > max_bytes:
                 continue
         entries.append(entry)
         selected[evidence_id] = hit.model_copy(update={"excerpt": entry["text"]})
@@ -112,7 +112,9 @@ class NotebookAnswers:
         self.engine = engine
         self.generation = Lock()
 
-    def ask(self, notebook_id: str, request: AskRequest) -> AnswerResult:
+    def ask(self, notebook_id: str, request: AskRequest, engine: AnswerModel | None = None) -> AnswerResult:
+        # Snapshot one connection for the entire answer, including its reported model.
+        engine = engine or self.engine
         result = self.search.search(notebook_id, request.question, request.top_k)
         if not result.hits:
             return AnswerResult(status="insufficient_evidence")
@@ -122,22 +124,22 @@ class NotebookAnswers:
         if not self.generation.acquire(blocking=False):
             raise SourceError("model_busy", "Another notebook answer is being generated. Retry shortly.")
         try:
-            draft = self.engine.generate(prompt)
+            draft = engine.generate(prompt)
         finally:
             self.generation.release()
         if not draft.claims:
-            return AnswerResult(status="insufficient_evidence", model=self.engine.model)
+            return AnswerResult(status="insufficient_evidence", model=engine.model)
 
         lines = []
         citations = []
         for marker, claim in enumerate(draft.claims, 1):
             hit = selected.get(claim.evidence_id)
             if hit is None or (relative := hit.excerpt.find(claim.quote)) < 0:
-                raise SourceError("model_citation_invalid", "The local model cited a fragment or quote outside the supplied evidence.")
+                raise SourceError("model_citation_invalid", "The model cited a fragment or quote outside the supplied evidence.")
             citations.append(Evidence(
                 marker=marker, quote=claim.quote,
                 segment_offset=hit.segment_offset + relative, citation=hit.citation,
             ))
             lines.append(f"{claim.text} [{marker}]")
         self.search.verify_evidence(notebook_id, citations)
-        return AnswerResult(status="answered", answer="\n".join(lines), model=self.engine.model, citations=citations)
+        return AnswerResult(status="answered", answer="\n".join(lines), model=engine.model, citations=citations)

@@ -46,6 +46,15 @@ def _status(client, source_id, status):
     pytest.fail(f"Expected {status}, got {data}")
 
 
+def test_web_interface_and_local_assets_are_served(tmp_path):
+    with _client(Settings(data_dir=tmp_path)) as client:
+        response = client.get("/")
+        assert response.status_code == 200 and 'lang="ru"' in response.text
+        assert client.get("/assets/app.js").status_code == 200
+        assert client.get("/assets/app.css").status_code == 200
+        assert client.get("/docs").status_code == 200
+
+
 def test_api_creates_notebook_imports_multiple_sources_and_deduplicates(tmp_path):
     with _client(Settings(data_dir=tmp_path)) as client:
         assert client.get("/api/health").json() == {"status": "ok", "worker_running": True}
@@ -243,3 +252,27 @@ def test_api_backup_is_portable_to_a_fresh_data_directory(tmp_path):
         bad = second.post("/api/notebooks/import", files={"file": ("bad.zip", corrupt.getvalue())})
         assert bad.status_code == 422 and bad.json()["detail"]["code"] == "invalid_backup"
         assert len(second.get("/api/notebooks").json()) == 1
+
+
+def test_csv_multiline_import_and_ambiguous_delimiter_diagnostic(tmp_path):
+    with _client(Settings(data_dir=tmp_path)) as client:
+        notebook_id = _notebook(client)["id"]
+        text = 'code;qty;price;day;note\r\n001;12;10,250;2026-10-25;"Line 1\r\nLine 2"\r\n'
+        upload = _upload(client, notebook_id, "multiline.csv", text.encode("utf-8-sig"))
+        assert upload.status_code == 202
+        source_id = upload.json()["id"]
+        _status(client, source_id, "ready")
+        summary = client.get(f"/api/sources/{source_id}").json()
+        assert summary["metadata"]["delimiter"] == ";"
+        content = client.get(f"/api/sources/{source_id}/content").json()
+        table, = content["normalized_content"]["tables"]
+        assert table["headers"] == ["code", "qty", "price", "day", "note"]
+        row, = table["rows"]
+        assert [cell["value"] for cell in row["cells"]] == ["001", 12, "10.250", "2026-10-25", "Line 1\r\nLine 2"]
+        assert row["cell_range"] == "A2:E2"
+        assert (row["line_start"], row["line_end"]) == (2, 3)
+
+        upload = _upload(client, notebook_id, "ambiguous.csv", b"a;b,c\n1;2,3\n")
+        assert upload.status_code == 202
+        failed = _status(client, upload.json()["id"], "failed")
+        assert failed["error_details"]["code"] == "csv_dialect_undetermined"

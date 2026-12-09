@@ -4,16 +4,17 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO, Literal
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import insert, select
 
 from open_notebook.models.research import ContentSegment, Notebook, ProcessingStatus, Source
+from open_notebook.models.studio import Note
 from open_notebook.services.research import ResearchService, notebook_model, require_row, segment_model, segment_values, source_model
 from open_notebook.sources.base import SourceError, SourceInput
 from open_notebook.storage.blobs import safe_filename, valid_hash
-from open_notebook.storage.database import ContentRow, NotebookRow, SegmentRow, SourceRow
+from open_notebook.storage.database import ContentRow, NotebookRow, NoteRow, SegmentRow, SourceRow
 
 
 class Manifest(BaseModel):
@@ -55,6 +56,16 @@ class NotebookBackup:
             manifest = Manifest(format="open-notebook/1", notebook=notebook, source_ids=[UUID(value) for value in ids])
             archive.writestr("manifest.json", manifest.model_dump_json())
             expanded = 0
+            notes = list(session.scalars(select(NoteRow).where(NoteRow.notebook_id == notebook_id)))
+            if len(notes) > 1000:
+                raise SourceError("archive_too_large", "The notebook contains too many notes for one backup.")
+            if notes:
+                document = json.dumps([Note(**{k: getattr(row, k) for k in Note.model_fields}).model_dump(mode="json")
+                                       for row in notes], ensure_ascii=False).encode()
+                if len(document) > min(16 * 1024**2, self.archive_limit * 4):
+                    raise SourceError("archive_too_large", "Notebook notes exceed the backup size limit.")
+                expanded += len(document)
+                archive.writestr("studio.json", document)
             for source_id in ids:
                 row = session.get(SourceRow, source_id)
                 content = session.get(ContentRow, source_id)
@@ -93,7 +104,7 @@ class NotebookBackup:
     def _restore(self, archive: zipfile.ZipFile) -> Notebook:
         files = archive.infolist()
         names = {item.filename for item in files}
-        if (len(files) != len(names) or len(files) > 8001 or
+        if (len(files) != len(names) or len(files) > 8002 or
                 sum(item.file_size for item in files) > self.archive_limit * 4 or
                 any(item.flag_bits & 1 for item in files)):
             raise SourceError("invalid_backup", "Invalid archive entries or expanded size limit exceeded.")
@@ -111,6 +122,7 @@ class NotebookBackup:
             session.flush()
             file_hashes = set()
             urls = set()
+            source_map = {}
             for source_id in manifest.source_ids:
                 member = f"sources/{source_id}.json"
                 expected.add(member)
@@ -143,7 +155,44 @@ class NotebookBackup:
                     urls.add(url)
                 else:
                     raise SourceError("invalid_backup", "A source must declare one original file or one URL.")
-                self._restore_item(session, notebook.id, item)
+                source_map[source.id] = (self._restore_item(session, notebook.id, item), source)
+            if "studio.json" in names:
+                expected.add("studio.json")
+                documents = json.loads(self._read_json(archive, "studio.json", 16 * 1024**2))
+                if not isinstance(documents, list) or len(documents) > 1000:
+                    raise SourceError("invalid_backup", "Invalid notebook notes.")
+                for document in documents:
+                    note = Note.model_validate(document)
+                    if note.notebook_id != manifest.notebook.id or len(note.body) > 100_000 or len(note.title) > 300:
+                        raise SourceError("invalid_backup", "Invalid note identifiers or size.")
+                    report = note.report.model_copy(deep=True) if note.report else None
+                    if report:
+                        for item in report.citations:
+                            citation = item.citation
+                            old_id = citation.source_id
+                            if old_id in source_map:
+                                new_id, source = source_map[old_id]
+                                citation.source_id = new_id
+                                citation.segment_id = str(uuid5(UUID(new_id), str(citation.sequence_number)))
+                                if source.original_url:
+                                    citation.href = source.original_url
+                                    if source.source_type == "youtube" and citation.timestamp_start is not None:
+                                        from open_notebook.services.retrieval import citation_href
+                                        citation.href = citation_href({"source_id": new_id, "source_type": source.source_type,
+                                                                     "original_url": source.original_url,
+                                                                     "timestamp_start": citation.timestamp_start})
+                                else:
+                                    citation.href = f"/api/sources/{new_id}/original"
+                                    if citation.page_number is not None:
+                                        citation.href += f"#page={citation.page_number}"
+                            else:
+                                citation.href = ""
+                        report.sources = [{**s, "id": source_map[s["id"]][0] if s["id"] in source_map else s["id"]}
+                                          for s in report.sources]
+                    session.add(NoteRow(id=str(uuid4()), notebook_id=notebook.id, title=note.title, body=note.body,
+                                        kind=note.kind, report=report.model_dump(mode="json") if report else None,
+                                        version=1, archived=note.archived, created_at=note.created_at.isoformat(),
+                                        updated_at=note.updated_at.isoformat()))
             if names != expected:
                 raise SourceError("invalid_backup", "The archive contains unexpected files.")
             for staged, digest in originals:
@@ -157,7 +206,7 @@ class NotebookBackup:
         return archive.read(member)
 
     @staticmethod
-    def _restore_item(session, notebook_id: str, item: BackupItem) -> None:
+    def _restore_item(session, notebook_id: str, item: BackupItem) -> str:
         source = item.source
         pair = (source.raw_content, source.normalized_content)
         if ((source.processing_status == ProcessingStatus.READY or item.segments) and pair[1] is None
@@ -183,3 +232,4 @@ class NotebookBackup:
             segments.append(segment_values(segment, new_id, index))
         if segments:
             session.execute(insert(SegmentRow), segments)
+        return new_id

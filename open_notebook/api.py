@@ -6,6 +6,8 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, File, Query, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,11 +19,14 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from open_notebook.config import Settings
 from open_notebook.models.rag import AnswerResult, AskRequest, SearchResult
+from open_notebook.models.studio import DeepResearchInput, Note, NoteInput, NoteSummary, NoteUpdate, ResearchJob
 from open_notebook.models.research import (
     ContentSegment, Notebook, NotebookFields, ProcessingStatus, SourceContent, SourceSummary,
 )
-from open_notebook.services.rag import NotebookAnswers, OllamaClient
+from open_notebook.services.rag import NotebookAnswers
+from open_notebook.services.providers import ConnectionInput, ConnectionsView, ConnectionView, ModelConnections, provider_catalog
 from open_notebook.services.research import ResearchService
+from open_notebook.services.studio import Studio
 from open_notebook.services.retrieval import NotebookSearch
 from open_notebook.sources.base import SourceError
 from open_notebook.sources.registry import SourceExtractorRegistry, build_registry
@@ -34,6 +39,7 @@ Offset = Annotated[int, Query(ge=0)]
 FileUpload = Annotated[UploadFile, File()]
 _NO_SNIFF = {"X-Content-Type-Options": "nosniff"}
 _SWAGGER_ASSETS = Path(__file__).with_name("swagger_assets")
+_WEB_ASSETS = Path(__file__).with_name("web")
 _SWAGGER_VERSION = "5.36.0"
 
 
@@ -119,11 +125,11 @@ Research = Annotated[ResearchService, Depends(_service)]
 def _error_code(error: SourceError) -> int:
     if error.code == "not_found":
         return 404
-    if error.code in {"model_busy", "ollama_unavailable", "model_missing"}:
+    if error.code in {"model_busy", "ollama_unavailable", "codex_unavailable", "model_missing", "provider_unavailable"}:
         return 503
-    if error.code in {"model_request_failed", "model_output_invalid", "model_citation_invalid"}:
+    if error.code in {"model_request_failed", "model_output_invalid", "model_citation_invalid", "provider_auth_failed"}:
         return 502
-    if error.code == "evidence_changed":
+    if error.code in {"evidence_changed", "note_conflict"}:
         return 409
     if error.code == "model_timeout":
         return 504
@@ -156,11 +162,15 @@ def create_app(settings: Settings | None = None, registry: SourceExtractorRegist
                 research = ResearchService(database, blobs, handlers, settings.max_upload_bytes)
                 app.state.research = research
                 app.state.search = NotebookSearch(database)
-                app.state.answers = NotebookAnswers(app.state.search, OllamaClient(settings.ollama_model, settings.ollama_port))
+                app.state.models = ModelConnections(settings)
+                app.state.answers = NotebookAnswers(app.state.search, app.state.models.engine())
+                app.state.studio = Studio(database, app.state.search, app.state.answers.generation)
+                app.state.studio.start()
                 research.worker.start()
                 try:
                     yield
                 finally:
+                    app.state.studio.stop()
                     research.worker.stop()
             finally:
                 database.engine.dispose()
@@ -169,6 +179,11 @@ def create_app(settings: Settings | None = None, registry: SourceExtractorRegist
     app.add_middleware(LocalRequestLimits, upload=settings.max_upload_bytes, archive=settings.max_archive_bytes)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "::1", "[::1]"], www_redirect=False)
     app.mount("/docs-assets", StaticFiles(directory=_SWAGGER_ASSETS), name="Swagger assets")
+    app.mount("/assets", StaticFiles(directory=_WEB_ASSETS), name="Web assets")
+
+    @app.get("/", include_in_schema=False)
+    def web_interface():
+        return FileResponse(_WEB_ASSETS / "index.html", headers=_NO_SNIFF)
 
     @app.get("/docs", include_in_schema=False)
     def documentation():
@@ -187,6 +202,50 @@ def create_app(settings: Settings | None = None, registry: SourceExtractorRegist
             {"detail": {"code": error.code, "message": str(error), "details": error.details}},
             status_code=_error_code(error),
         )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, error):
+        if request.url.path.startswith("/api/model-connections"):
+            # Pydantic's default 'input' field may contain the submitted API key.
+            errors = [{"loc": e["loc"], "type": e["type"], "msg": "Проверьте значение поля."} for e in error.errors()]
+            return JSONResponse({"detail": {"message": "Проверьте настройки подключения.", "errors": errors}}, status_code=422)
+        return await request_validation_exception_handler(request, error)
+
+    @app.get("/api/model-providers", tags=["Models"])
+    def model_providers():
+        return provider_catalog()
+
+    @app.get("/api/model-connections", tags=["Models"])
+    def model_connections(request: Request, response: Response) -> ConnectionsView:
+        response.headers["Cache-Control"] = "no-store"
+        return request.app.state.models.view()
+
+    @app.post("/api/model-connections", tags=["Models"], status_code=201)
+    def add_model_connection(payload: ConnectionInput, request: Request) -> ConnectionView:
+        return request.app.state.models.save(payload)
+
+    @app.put("/api/model-connections/{id}", tags=["Models"])
+    def update_model_connection(id: UUID, payload: ConnectionInput, request: Request) -> ConnectionView:
+        return request.app.state.models.save(payload, str(id))
+
+    @app.delete("/api/model-connections/{id}", tags=["Models"], status_code=204)
+    def delete_model_connection(id: UUID, request: Request) -> Response:
+        request.app.state.models.delete(str(id))
+        return Response(status_code=204)
+
+    @app.post("/api/model-connections/{id}/activate", tags=["Models"])
+    def activate_model_connection(id: str, request: Request) -> ConnectionsView:
+        return request.app.state.models.activate(id)
+
+    @app.post("/api/model-connections/{id}/test", tags=["Models"])
+    def test_model_connection(id: str, request: Request):
+        lock = request.app.state.answers.generation
+        if not lock.acquire(blocking=False):
+            raise SourceError("model_busy", "Другой ответ ещё генерируется. Повторите проверку позже.")
+        try:
+            return request.app.state.models.test(id)
+        finally:
+            lock.release()
 
     @app.get("/api/health", tags=["System"])
     def health(research: Research):
@@ -230,13 +289,49 @@ def create_app(settings: Settings | None = None, registry: SourceExtractorRegist
 
     @app.post("/api/notebooks/{id}/ask", tags=["RAG"], responses={
         409: {"description": "Cited source content changed during generation."},
-        502: {"description": "Invalid output or error from local Ollama."},
+        502: {"description": "Invalid output or error from the configured model."},
         503: {"description": "Local model unavailable, missing, or busy."},
-        504: {"description": "Local model timed out."},
+        504: {"description": "Model timed out."},
     })
     def ask_notebook(id: UUID, payload: AskRequest, request: Request) -> AnswerResult:
-        """Ask local Ollama to answer from retrieved passages and verify its evidence quotes."""
-        return request.app.state.answers.ask(str(id), payload)
+        """Ask the configured model to answer from retrieved passages and verify its evidence quotes."""
+        return request.app.state.answers.ask(str(id), payload, request.app.state.models.engine())
+
+    @app.get("/api/notebooks/{id}/notes", tags=["Studio"])
+    def list_notes(id: UUID, request: Request, archived: bool = False) -> list[NoteSummary]:
+        return request.app.state.studio.notes(str(id), archived)
+
+    @app.post("/api/notebooks/{id}/notes", tags=["Studio"], status_code=201)
+    def create_note(id: UUID, payload: NoteInput, request: Request) -> Note:
+        return request.app.state.studio.add_note(str(id), payload)
+
+    @app.get("/api/notebooks/{id}/notes/{note_id}", tags=["Studio"])
+    def get_note(id: UUID, note_id: UUID, request: Request) -> Note:
+        return request.app.state.studio.note(str(id), str(note_id))
+
+    @app.put("/api/notebooks/{id}/notes/{note_id}", tags=["Studio"])
+    def update_note(id: UUID, note_id: UUID, payload: NoteUpdate, request: Request) -> Note:
+        return request.app.state.studio.edit_note(str(id), str(note_id), payload)
+
+    @app.post("/api/notebooks/{id}/notes/{note_id}/archive", tags=["Studio"])
+    def archive_note(id: UUID, note_id: UUID, request: Request, archived: bool = True) -> Note:
+        return request.app.state.studio.archive(str(id), str(note_id), archived)
+
+    @app.post("/api/notebooks/{id}/deep-research", tags=["Studio"], status_code=202)
+    def start_deep_research(id: UUID, payload: DeepResearchInput, request: Request) -> ResearchJob:
+        return request.app.state.studio.submit(str(id), payload, request.app.state.models.engine())
+
+    @app.get("/api/notebooks/{id}/deep-research", tags=["Studio"])
+    def list_deep_research(id: UUID, request: Request) -> list[ResearchJob]:
+        return request.app.state.studio.jobs(str(id))
+
+    @app.get("/api/notebooks/{id}/deep-research/{job_id}", tags=["Studio"])
+    def get_deep_research(id: UUID, job_id: UUID, request: Request) -> ResearchJob:
+        return request.app.state.studio.job(str(id), str(job_id))
+
+    @app.post("/api/notebooks/{id}/deep-research/{job_id}/cancel", tags=["Studio"])
+    def cancel_deep_research(id: UUID, job_id: UUID, request: Request) -> ResearchJob:
+        return request.app.state.studio.cancel(str(id), str(job_id))
 
     @app.get("/api/notebooks/{id}/export", tags=["Backups"], response_class=FileResponse)
     def export_notebook(id: UUID, research: Research):

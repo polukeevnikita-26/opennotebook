@@ -6,3 +6,5 @@ build/
 dist/
 output/
 /models/
+model-connections.json
+.model-connections-*
