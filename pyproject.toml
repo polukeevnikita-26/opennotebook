@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-notebook-youtube"
+version = "0.3.0"
+description = "Local research notebooks, structured source extraction, and cited answers"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic>=2.7,<3",
+  "requests>=2.32,<3",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.32,<1",
+  "python-multipart>=0.0.20,<1",
+  "sqlalchemy>=2.0,<3",
+  "alembic>=1.14,<2",
+  "pymupdf>=1.24.11,<2",
+  "python-docx>=1.2,<2",
+  "openpyxl>=3.1,<4",
+  "trafilatura>=2.0,<3",
+  "charset-normalizer>=3.4,<4",
+  "urllib3>=2.2,<3",
+  "youtube-transcript-api>=1.2,<2",
+  "yt-dlp[default]>=2025.11.12",
+]
+
+[project.optional-dependencies]
+linux = ["faster-whisper>=1.2,<2"]
+browser = ["playwright>=1.52,<2"]
+test = ["pytest>=8,<10", "httpx>=0.27,<1"]
+
+[tool.setuptools.packages.find]
+include = ["open_notebook*"]
+
+[tool.setuptools.package-data]
+open_notebook = ["swagger_assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["network: uses the public Internet"]

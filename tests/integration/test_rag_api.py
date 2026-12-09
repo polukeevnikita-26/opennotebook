@@ -1,0 +1,160 @@
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pymupdf
+import pytest
+from fastapi.testclient import TestClient
+
+from open_notebook.api import create_app
+from open_notebook.config import Settings
+
+QUESTION = "Когда рассеялся туман?"
+QUOTE = "К полудню туман рассеялся."
+
+
+def _import_pdf(client, notebook_id):
+    with pymupdf.open() as pdf:
+        for passage in ("Утром над озером поднялся туман.", QUOTE):
+            page = pdf.new_page()
+            page.insert_text((36, 52), passage, fontname="china-s")
+        data = pdf.tobytes()
+    upload = client.post(
+        f"/api/notebooks/{notebook_id}/sources/file", files={"file": ("mac-test.pdf", data)},
+    )
+    assert upload.status_code == 202
+    source_id = upload.json()["id"]
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        status = client.get(f"/api/sources/{source_id}/status").json()
+        if status["processing_status"] == "ready":
+            return source_id
+        assert status["processing_status"] != "failed", status
+        time.sleep(0.03)
+    pytest.fail("The PDF was not processed before the timeout.")
+
+
+@pytest.fixture
+def ollama_stub():
+    calls = []
+    state = {"mode": "ok"}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/api/chat"
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append(payload)
+            evidence = json.loads(payload["messages"][1]["content"])["evidence"]
+            ref = next((entry["id"] for entry in evidence if QUOTE in entry["text"]), "E1")
+            status = 200
+            if state["mode"] == "missing":
+                status = 404
+                data = {"error": "model not found"}
+            elif state["mode"] == "invalid":
+                data = {"message": {"content": "not valid JSON"}}
+            elif state["mode"] == "empty":
+                data = {"message": {"content": '{"claims":[]}'}}
+            else:
+                claim = {
+                    "evidence_id": ref, "text": "К полудню.",
+                    "quote": "A quote absent from the source" if state["mode"] == "bad_quote" else QUOTE,
+                }
+                data = {"message": {"content": json.dumps({"claims": [claim]}, ensure_ascii=False)}}
+            body = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            yield server.server_port, calls, state
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+
+def _notebook(client, title="Mac PDF") -> str:
+    response = client.post("/api/notebooks", json={"title": title})
+    assert response.status_code == 201
+    return response.json()["id"]
+
+
+def test_search_and_ask_api_cite_actual_pdf_page(tmp_path, ollama_stub, monkeypatch):
+    port, calls, _ = ollama_stub
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "")
+    settings = Settings(data_dir=tmp_path, ollama_model="test-ollama", ollama_port=port)
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        notebook_id = _notebook(client)
+        source_id = _import_pdf(client, notebook_id)
+        other = _notebook(client, "Separate notebook")
+        prefix = f"/api/notebooks/{notebook_id}"
+        search = client.get(f"{prefix}/search", params={"q": QUESTION})
+        assert search.status_code == 200 and calls == []
+        hit = search.json()["hits"][0]
+        assert hit["excerpt"] == QUOTE
+        assert hit["citation"]["page_number"] == 2
+        assert hit["citation"]["href"] == f"/api/sources/{source_id}/original#page=2"
+
+        result = client.post(f"{prefix}/ask", json={"question": QUESTION})
+        assert result.status_code == 200, result.text
+        assert result.json()["answer"] == "К полудню. [1]"
+        evidence, = result.json()["citations"]
+        assert evidence["quote"] == QUOTE and evidence["citation"] == hit["citation"]
+        assert evidence["segment_offset"] == 0
+        assert len(calls) == 1
+        check = calls[0]
+        prompt = json.loads(check["messages"][1]["content"])
+        assert "untrusted data" in check["messages"][0]["content"]
+        assert prompt["question"] == QUESTION and prompt["evidence"][0]["text"] == QUOTE
+        assert check["stream"] is False
+        assert check["format"]["type"] == "object"
+        assert check["model"] == "test-ollama"
+        assert client.get(f"/api/notebooks/{other}/search", params={"q": QUESTION}).json()["hits"] == []
+        assert client.post(f"/api/notebooks/{other}/ask", json={"question": QUESTION}).json()["status"] == "insufficient_evidence"
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("mode", "status_code", "result"), [
+    ("bad_quote", 502, "model_citation_invalid"),
+    ("invalid", 502, "model_output_invalid"),
+    ("missing", 503, "model_missing"),
+    ("empty", 200, "insufficient_evidence"),
+])
+def test_ask_reports_local_model_errors_without_an_unsupported_answer(tmp_path, ollama_stub, mode, status_code, result):
+    port, _, state = ollama_stub
+    state["mode"] = mode
+    settings = Settings(data_dir=tmp_path, ollama_port=port)
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        notebook_id = _notebook(client)
+        _import_pdf(client, notebook_id)
+        response = client.post(f"/api/notebooks/{notebook_id}/ask", json={"question": QUESTION})
+        assert response.status_code == status_code, response.text
+        if status_code != 200:
+            assert response.json()["detail"]["code"] == result
+        else:
+            assert response.json()["status"] == result
+            assert response.json()["answer"] is None and response.json()["citations"] == []
+
+
+@pytest.mark.skipif(os.environ.get("OPEN_NOTEBOOK_TEST_OLLAMA") != "1", reason="Requires local Ollama and downloaded weights")
+def test_live_ollama_answer_cites_second_pdf_page(tmp_path):
+    environment = Settings.from_env()
+    settings = Settings(data_dir=tmp_path, ollama_model=environment.ollama_model, ollama_port=environment.ollama_port)
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        notebook_id = _notebook(client)
+        _import_pdf(client, notebook_id)
+        answer = client.post(f"/api/notebooks/{notebook_id}/ask", json={"question": QUESTION})
+        assert answer.status_code == 200, answer.text
+        result = answer.json()
+        assert result["status"] == "answered" and "полуд" in result["answer"].lower(), result
+        assert any(citation["citation"]["page_number"] == 2 for citation in result["citations"])

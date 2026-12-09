@@ -1,0 +1,53 @@
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
+
+
+class Citation(BaseModel):
+    source_id: str
+    segment_id: str
+    source_type: str
+    title: str
+    href: str
+    content_hash: str | None = None
+    sequence_number: int
+    section_title: str | None = None
+    page_number: int | None = None
+    timestamp_start: float | None = None
+    timestamp_end: float | None = None
+    sheet_name: str | None = None
+    cell_range: str | None = None
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class SearchHit(BaseModel):
+    excerpt: str
+    segment_offset: int
+    citation: Citation
+
+
+class SearchResult(BaseModel):
+    notebook_id: str
+    query: str
+    hits: list[SearchHit]
+
+
+class AskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    question: str = Field(min_length=1, max_length=500)
+    top_k: int = Field(default=5, ge=1, le=8)
+
+
+class Evidence(BaseModel):
+    marker: int
+    quote: str
+    segment_offset: int
+    citation: Citation
+
+
+class AnswerResult(BaseModel):
+    status: Literal["answered", "insufficient_evidence"]
+    answer: str | None = None
+    model: str | None = None
+    citations: list[Evidence] = Field(default_factory=list)
