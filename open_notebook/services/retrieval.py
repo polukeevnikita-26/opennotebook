@@ -2,7 +2,7 @@ import json
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from sqlalchemy import func, select, text
+from sqlalchemy import bindparam, func, select, text
 
 from open_notebook.models.rag import Citation, Evidence, SearchHit, SearchResult
 from open_notebook.services.research import require_row
@@ -27,6 +27,7 @@ _MATCH = text("""
           JOIN content_segments AS segment ON segment.rowid = segment_search.rowid
           JOIN sources AS source ON source.id = segment.source_id
          WHERE segment_search MATCH :expression AND source.notebook_id = :notebook_id
+           AND (:all_sources = 1 OR source.id IN :source_ids)
          ORDER BY score, segment.rowid
          LIMIT :max_hits
     )
@@ -38,7 +39,7 @@ _MATCH = text("""
       JOIN content_segments AS s ON s.rowid = results.row_id
       JOIN sources AS source ON source.id = s.source_id
      ORDER BY results.score, results.row_id
-""")
+""").bindparams(bindparam("source_ids", expanding=True))
 
 
 def match_expression(query: str) -> str:
@@ -66,13 +67,14 @@ class NotebookSearch:
     def __init__(self, database: Database):
         self.database = database
 
-    def search(self, notebook_id: str, query: str, limit: int) -> SearchResult:
+    def search(self, notebook_id: str, query: str, limit: int, source_ids: list[str] | None = None) -> SearchResult:
         expression = match_expression(query)
         with self.database.sessions() as session:
             require_row(session, NotebookRow, notebook_id)
             if not expression:
                 return SearchResult(notebook_id=notebook_id, query=query, hits=[])
-            rows = session.execute(_MATCH, {"expression": expression, "notebook_id": notebook_id, "max_hits": limit})
+            rows = session.execute(_MATCH, {"expression": expression, "notebook_id": notebook_id, "max_hits": limit,
+                                           "all_sources": int(source_ids is None), "source_ids": source_ids or []})
             hits = []
             for row in rows.mappings():
                 if row["segment_offset"] < 0 or not row["excerpt"].strip():

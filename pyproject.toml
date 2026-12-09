@@ -35,7 +35,7 @@ test = ["pytest>=8,<10", "httpx>=0.27,<1"]
 include = ["open_notebook*"]
 
 [tool.setuptools.package-data]
-open_notebook = ["swagger_assets/*"]
+open_notebook = ["swagger_assets/*", "web/*", "services/provider_catalog.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

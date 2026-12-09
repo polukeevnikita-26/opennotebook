@@ -154,6 +154,77 @@ def csv_cell(text: str, delimiter: str) -> dict:
     return {"raw": text, "value": text, "type": "string"}
 
 
+_CSV_DELIMITERS = ",;\t|"
+_CSV_SAMPLE_CHARS = 64 * 1024
+_CSV_SAMPLE_RECORDS = 32
+
+
+class _CsvSampleLimit(Exception):
+    pass
+
+
+def _csv_sample_lines(text: str):
+    """Bound lookahead without handing a truncated physical line to csv.reader."""
+    remaining = _CSV_SAMPLE_CHARS
+    with io.StringIO(text[:_CSV_SAMPLE_CHARS + 1], newline="") as stream:
+        while line := stream.readline(remaining + 1):
+            if len(line) > remaining:
+                raise _CsvSampleLimit
+            remaining -= len(line)
+            yield line
+
+
+def _csv_dialect(text: str) -> dict:
+    # Sniffer supplies quoting/space hints, never an unchecked delimiter decision.
+    formats = [{"delimiter": delimiter, "skipinitialspace": spaces}
+               for delimiter in _CSV_DELIMITERS for spaces in (True, False)]
+    try:
+        hint = csv.Sniffer().sniff(text[:_CSV_SAMPLE_CHARS], delimiters=_CSV_DELIMITERS)
+        formats.append({"delimiter": hint.delimiter, "quotechar": hint.quotechar,
+                        "skipinitialspace": hint.skipinitialspace})
+    except csv.Error:
+        pass
+
+    samples = []
+    errors = []
+    limited = False
+    for dialect in formats:
+        reader = csv.reader(_csv_sample_lines(text), **dialect, strict=True)
+        widths = []
+        try:
+            while len(widths) < _CSV_SAMPLE_RECORDS:
+                row = next(reader)
+                if row:
+                    widths.append(len(row))
+        except StopIteration:
+            pass
+        except _CsvSampleLimit:
+            # Only completed logical records contribute to the decision.
+            limited = True
+        except csv.Error:
+            errors.append(reader.line_num)
+            continue
+        if widths:
+            samples.append((dialect, widths))
+
+    multiple = [(dialect, widths) for dialect, widths in samples if widths[0] > 1]
+    consistent = [(dialect, widths) for dialect, widths in multiple if len(set(widths)) == 1]
+    for candidates in (consistent, multiple):
+        choices = {dialect["delimiter"]: dialect for dialect, _ in candidates}
+        if len(choices) == 1:
+            return next(iter(choices.values()))
+        if choices:
+            raise SourceError("csv_dialect_undetermined", "Multiple CSV delimiters fit the records; the delimiter is ambiguous.")
+    if errors:
+        raise SourceError("invalid_csv", f"Invalid CSV near line {errors[0]}.")
+    if samples and all(width == 1 for _, widths in samples for width in widths):
+        choices = {dialect["delimiter"]: dialect for dialect, _ in samples}
+        return choices.get(",", samples[-1][0])
+    if not samples and not limited:
+        raise SourceError("invalid_csv", "The CSV contains no header row.")
+    raise SourceError("csv_dialect_undetermined", "Could not determine the CSV delimiter from complete records within the sample limit.")
+
+
 class CsvExtractor(BaseSourceExtractor):
     source_type = "csv"
     extensions = (".csv",)
@@ -164,15 +235,10 @@ class CsvExtractor(BaseSourceExtractor):
 
     def extract(self, source: SourceInput) -> ExtractedSource:
         text, encoding = decode_text(source.file())
-        try:
-            sample = text[:8192]
-            if len(text) > len(sample) and "\n" in sample:
-                sample = sample.rsplit("\n", 1)[0]
-            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
-        except csv.Error:
-            dialect = csv.get_dialect("excel")
+        dialect = _csv_dialect(text)
+        delimiter = dialect["delimiter"]
 
-        reader = csv.reader(io.StringIO(text, newline=""), dialect, strict=True)
+        reader = csv.reader(io.StringIO(text, newline=""), **dialect, strict=True)
         headers = []
         rows = []
         segments = []
@@ -197,13 +263,13 @@ class CsvExtractor(BaseSourceExtractor):
             if record == 1:
                 headers = row
             else:
-                rows.append({**location, "cell_range": cell_range, "cells": [csv_cell(cell, dialect.delimiter) for cell in row]})
+                rows.append({**location, "cell_range": cell_range, "cells": [csv_cell(cell, delimiter) for cell in row]})
             segments.append(SegmentLocation(text=" | ".join(row), cell_range=cell_range, metadata=location))
         if not headers:
             raise SourceError("invalid_csv", "The CSV contains no header row.")
         table = {"headers": headers, "rows": rows}
         return ExtractedSource(
             "csv", {"text": text}, segments,
-            metadata={"encoding": encoding, "delimiter": dialect.delimiter},
+            metadata={"encoding": encoding, "delimiter": delimiter},
             tables=[table],
         )

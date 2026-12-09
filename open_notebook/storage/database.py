@@ -6,7 +6,7 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import JSON, Column, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, URL, create_engine, event
+from sqlalchemy import JSON, Boolean, Column, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, URL, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 
@@ -80,6 +80,36 @@ class SegmentRow(Base):
     sheet_name = Column(Text)
     cell_range = Column(String)
     info = Column("metadata", JSON, nullable=False)
+
+
+class NoteRow(Base):
+    __tablename__ = "notes"
+    id = Column(String(36), primary_key=True)
+    notebook_id = Column(ForeignKey("notebooks.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(Text, nullable=False)
+    body = Column(Text, nullable=False)
+    kind = Column(String, nullable=False)
+    report = Column(JSON(none_as_null=True))
+    version = Column(Integer, nullable=False)
+    archived = Column(Boolean, nullable=False)
+    created_at = Column(String, nullable=False)
+    updated_at = Column(String, nullable=False)
+
+
+class ResearchJobRow(Base):
+    __tablename__ = "research_jobs"
+    id = Column(String(36), primary_key=True)
+    notebook_id = Column(ForeignKey("notebooks.id", ondelete="CASCADE"), nullable=False, index=True)
+    topic = Column(Text, nullable=False)
+    source_ids = Column(JSON, nullable=False)
+    model = Column(Text, nullable=False)
+    status = Column(String, nullable=False)
+    progress = Column(Integer, nullable=False)
+    stage = Column(Text, nullable=False)
+    note_id = Column(ForeignKey("notes.id", ondelete="SET NULL"))
+    error = Column(JSON(none_as_null=True))
+    created_at = Column(String, nullable=False)
+    updated_at = Column(String, nullable=False)
 
 
 class Database:

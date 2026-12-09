@@ -1,5 +1,7 @@
 import json
 import os
+import sys
+import textwrap
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +12,8 @@ from fastapi.testclient import TestClient
 
 from open_notebook.api import create_app
 from open_notebook.config import Settings
+from open_notebook.services.codex import CodexClient
+from open_notebook.sources.base import SourceError
 
 QUESTION = "Когда рассеялся туман?"
 QUOTE = "К полудню туман рассеялся."
@@ -158,3 +162,82 @@ def test_live_ollama_answer_cites_second_pdf_page(tmp_path):
         result = answer.json()
         assert result["status"] == "answered" and "полуд" in result["answer"].lower(), result
         assert any(citation["citation"]["page_number"] == 2 for citation in result["citations"])
+
+
+@pytest.fixture
+def codex_cli(tmp_path):
+    script = tmp_path / "codex-stub"
+    script.write_text(f"#!{sys.executable}\n" + textwrap.dedent('''\
+        import json, os, sys, time
+        from pathlib import Path
+        assert not any(key in os.environ for key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL'))
+        assert Path.cwd().name.startswith('open-notebook-codex-')
+        assert 'forced_login_method="chatgpt"' in sys.argv
+        prompt = sys.stdin.read()
+        assert 'Когда рассеялся туман?' in prompt
+        mode = os.environ.get('TEST_CODEX_MODE', 'ok')
+        if mode == 'timeout':
+            time.sleep(10)
+        if mode == 'auth':
+            sys.stderr.write('401 Unauthorized: please log in')
+            sys.exit(1)
+        output = Path(sys.argv[sys.argv.index('--output-last-message') + 1])
+        if mode == 'invalid':
+            output.write_text('not JSON')
+        else:
+            evidence = json.loads(prompt.rsplit('\\n\\n', 1)[1])['evidence']
+            passage = next(item for item in evidence if 'К полудню' in item['text'])
+            quote = 'A quote absent from the source' if mode == 'bad_quote' else 'К полудню туман рассеялся.'
+            output.write_text(json.dumps({'claims': [{'text': 'К полудню.', 'evidence_id': passage['id'], 'quote': quote}]}))
+    '''), encoding="utf-8")
+    script.chmod(0o700)
+    return str(script)
+
+
+@pytest.mark.parametrize(("mode", "http", "code"), [
+    ("ok", 200, None), ("invalid", 502, "model_output_invalid"),
+    ("bad_quote", 502, "model_citation_invalid"), ("auth", 503, "codex_unavailable"),
+])
+def test_codex_backend_uses_pdf_evidence_and_reports_errors(tmp_path, codex_cli, monkeypatch, mode, http, code):
+    monkeypatch.setenv("TEST_CODEX_MODE", mode)
+    for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
+        monkeypatch.setenv(key, "must-not-be-passed")
+    settings = Settings(data_dir=tmp_path / "data", rag_backend="codex", codex_binary=codex_cli)
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        notebook_id = _notebook(client)
+        source_id = _import_pdf(client, notebook_id)
+        result = client.post(f"/api/notebooks/{notebook_id}/ask", json={"question": QUESTION})
+        assert result.status_code == http, result.text
+        if code:
+            assert result.json()["detail"]["code"] == code
+        else:
+            answer = result.json()
+            assert answer["status"] == "answered" and answer["model"] == "codex"
+            assert answer["answer"] == "К полудню. [1]"
+            citation, = answer["citations"]
+            assert citation["quote"] == QUOTE
+            assert citation["citation"]["page_number"] == 2
+            assert citation["citation"]["source_id"] == source_id
+
+
+def test_codex_timeout_terminates_invocation(codex_cli, monkeypatch):
+    monkeypatch.setenv("TEST_CODEX_MODE", "timeout")
+    started = time.monotonic()
+    with pytest.raises(SourceError) as raised:
+        CodexClient(codex_cli, timeout=0.2).generate(json.dumps({"question": QUESTION}, ensure_ascii=False))
+    assert raised.value.code == "model_timeout"
+    assert time.monotonic() - started < 5
+
+
+def test_codex_missing_executable_has_actionable_diagnostic():
+    with pytest.raises(SourceError) as raised:
+        CodexClient("/nonexistent/open-notebook-codex").generate(QUESTION)
+    assert raised.value.code == "codex_unavailable"
+
+
+def test_rag_backend_configuration(monkeypatch):
+    monkeypatch.setenv("OPEN_NOTEBOOK_RAG_BACKEND", "codex")
+    assert Settings.from_env().rag_backend == "codex"
+    monkeypatch.setenv("OPEN_NOTEBOOK_RAG_BACKEND", "typo")
+    with pytest.raises(ValueError, match="OPEN_NOTEBOOK_RAG_BACKEND"):
+        Settings.from_env()

@@ -29,6 +29,13 @@ class Settings:
     whisper_model: str | None = None
     ollama_model: str = "qwen2.5:1.5b"
     ollama_port: int = 11434
+    rag_backend: str = "ollama"
+    codex_binary: str = "codex"
+    codex_model: str | None = None
+
+    def __post_init__(self):
+        if self.rag_backend not in {"ollama", "codex"}:
+            raise ValueError("OPEN_NOTEBOOK_RAG_BACKEND must be ollama or codex.")
 
     @classmethod
     def from_env(cls):
@@ -46,4 +53,7 @@ class Settings:
             whisper_model=os.environ.get("OPEN_NOTEBOOK_WHISPER_MODEL"),
             ollama_model=os.environ.get("OPEN_NOTEBOOK_RAG_MODEL", "qwen2.5:1.5b"),
             ollama_port=int(os.environ.get("OPEN_NOTEBOOK_OLLAMA_PORT", "11434")),
+            rag_backend=os.environ.get("OPEN_NOTEBOOK_RAG_BACKEND", "ollama"),
+            codex_binary=os.environ.get("OPEN_NOTEBOOK_CODEX_BIN", "codex"),
+            codex_model=os.environ.get("OPEN_NOTEBOOK_CODEX_MODEL") or None,
         )
