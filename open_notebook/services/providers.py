@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from open_notebook.config import Settings
 from open_notebook.services.codex import CodexClient
-from open_notebook.services.rag import GroundedDraft, OllamaClient, _RESPONSE_BYTES, _SYSTEM
+from open_notebook.services.rag import Draft, GroundedDraft, OllamaClient, _RESPONSE_BYTES, system_prompt
 from open_notebook.sources.base import SourceError
 
 Protocol = Literal["openai-chat", "openai-responses", "anthropic", "gemini"]
@@ -105,13 +105,17 @@ class ConnectionsView(BaseModel):
 
 
 class HTTPModel:
-    def __init__(self, connection: dict):
+    def __init__(self, connection: dict, *, local_schema: bool = False):
         self.connection = connection
         self.model = f"{connection['provider_id']}/{connection['model']}"
+        self.local_schema = local_schema
 
-    def generate(self, prompt: str) -> GroundedDraft:
+    def generate(self, prompt: str, *, schema: type[Draft] = GroundedDraft) -> Draft:
         c = self.connection
-        system = _SYSTEM + "\nReturn only JSON matching this schema: " + json.dumps(GroundedDraft.model_json_schema())
+        specification = schema.model_json_schema()
+        system = system_prompt(schema)
+        if not self.local_schema:
+            system += "\nReturn only JSON matching this schema: " + json.dumps(specification)
         headers = {"Content-Type": "application/json"}
         key = c.get("api_key", "")
         protocol = c["protocol"]
@@ -140,13 +144,16 @@ class HTTPModel:
                            "max_output_tokens": 4096, "store": False}
                 if c["json_mode"]:
                     payload["text"] = {"format": {"type": "json_schema", "name": "grounded_answer",
-                                                  "strict": True, "schema": GroundedDraft.model_json_schema()}}
+                                                  "strict": True, "schema": specification}}
             else:
                 suffix = "/chat/completions"
                 payload = {"model": c["model"], "stream": False, "max_tokens": 4096,
                            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
                 if c["json_mode"]:
                     payload["response_format"] = {"type": "json_object"}
+                if self.local_schema:
+                    payload.update(temperature=0, max_tokens=650)
+                    payload["response_format"] = {"type": "json_schema", "schema": specification}
         try:
             with requests.Session() as session:
                 session.trust_env = False
@@ -183,7 +190,7 @@ class HTTPModel:
             text = text.strip()
             if text.startswith("```") and text.endswith("```"):
                 text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            return GroundedDraft.model_validate_json(text)
+            return schema.model_validate_json(text)
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
             raise SourceError("model_output_invalid", "Провайдер не вернул корректный JSON с утверждениями и цитатами.") from exc
 
@@ -194,14 +201,17 @@ class ModelConnections:
         self.path = settings.data_dir / "model-connections.json"
         self.lock = RLock()
         self.profiles: dict[str, dict] = {}
-        self.active = "chatgpt" if settings.rag_backend == "codex" else "ollama"
+        self.active = {"codex": "chatgpt"}.get(settings.rag_backend, settings.rag_backend)
         if self.path.exists():
             try:
                 stored = json.loads(self.path.read_text(encoding="utf-8"))
                 for ident, profile in stored["connections"].items():
                     clean = ConnectionInput.model_validate(profile)
                     self.profiles[ident] = self._private(clean)
-                if stored["active"] not in {"chatgpt", "ollama", *self.profiles}:
+                builtin = {"chatgpt", "ollama"}
+                if settings.llamacpp_port is not None:
+                    builtin.add("llamacpp")
+                if stored["active"] not in builtin | self.profiles.keys():
                     raise ValueError("Unknown active connection")
                 self.active = stored["active"]
                 self.path.chmod(0o600)
@@ -234,6 +244,10 @@ class ModelConnections:
                        ConnectionView(id="ollama", name="Ollama — локально", provider_id="ollama", protocol="ollama",
                                       base_url=f"http://127.0.0.1:{self.settings.ollama_port}", model=self.settings.ollama_model,
                                       has_api_key=False, json_mode=True, builtin=True)]
+            if self.settings.llamacpp_port is not None:
+                builtin.append(ConnectionView(id="llamacpp", name="llama.cpp — локальная модель", provider_id="llamacpp",
+                                              protocol="openai-chat", base_url=f"http://127.0.0.1:{self.settings.llamacpp_port}/v1",
+                                              model=self.settings.llamacpp_model, has_api_key=False, json_mode=True, builtin=True))
             profiles = [ConnectionView(id=ident, has_api_key=bool(p["api_key"]), **{k: v for k, v in p.items() if k != "api_key"})
                         for ident, p in self.profiles.items()]
             return ConnectionsView(active_connection_id=self.active, connections=builtin + profiles)
@@ -280,6 +294,10 @@ class ModelConnections:
                 return CodexClient(self.settings.codex_binary, self.settings.codex_model)
             if ident == "ollama":
                 return OllamaClient(self.settings.ollama_model, self.settings.ollama_port)
+            if ident == "llamacpp" and self.settings.llamacpp_port is not None:
+                return HTTPModel({"provider_id": "llamacpp", "model": self.settings.llamacpp_model,
+                                  "protocol": "openai-chat", "json_mode": True,
+                                  "base_url": f"http://127.0.0.1:{self.settings.llamacpp_port}/v1"}, local_schema=True)
             if ident not in self.profiles:
                 raise SourceError("not_found", "Подключение не найдено.")
             return HTTPModel(dict(self.profiles[ident]))

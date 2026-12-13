@@ -1,4 +1,6 @@
 import argparse
+import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -9,10 +11,11 @@ from fastapi import Depends, FastAPI, File, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -287,15 +290,38 @@ def create_app(settings: Settings | None = None, registry: SourceExtractorRegist
         """Find matching passages with citations using the notebook's local full-text index."""
         return request.app.state.search.search(str(id), q, limit)
 
-    @app.post("/api/notebooks/{id}/ask", tags=["RAG"], responses={
+    @app.post("/api/notebooks/{id}/ask", tags=["RAG"], response_model=AnswerResult, responses={
+        200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}},
         409: {"description": "Cited source content changed during generation."},
         502: {"description": "Invalid output or error from the configured model."},
         503: {"description": "Local model unavailable, missing, or busy."},
         504: {"description": "Model timed out."},
     })
-    def ask_notebook(id: UUID, payload: AskRequest, request: Request) -> AnswerResult:
-        """Ask the configured model to answer from retrieved passages and verify its evidence quotes."""
-        return request.app.state.answers.ask(str(id), payload, request.app.state.models.engine())
+    def ask_notebook(id: UUID, payload: AskRequest, request: Request) -> AnswerResult | StreamingResponse:
+        """Synthesize an answer with verified citations. SSE clients receive progress and the final result."""
+        answers = request.app.state.answers
+        engine = request.app.state.models.engine()
+        if "text/event-stream" not in request.headers.get("accept", ""):
+            return answers.ask(str(id), payload, engine)
+
+        async def events():
+            work = asyncio.create_task(run_in_threadpool(answers.ask, str(id), payload, engine))
+            try:
+                yield ": preparing\n\n"
+                while not work.done():
+                    if not (await asyncio.wait({work}, timeout=5))[0]:
+                        yield ": checking sources\n\n"
+                result = await work
+                message = {"result": result.model_dump(mode="json")}
+            except SourceError as error:
+                message = {"error": {"code": error.code, "message": str(error), "status": _error_code(error)}}
+            finally:
+                if not work.done():
+                    work.cancel()
+            yield "data: " + json.dumps(message, ensure_ascii=False) + "\n\n"
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     @app.get("/api/notebooks/{id}/notes", tags=["Studio"])
     def list_notes(id: UUID, request: Request, archived: bool = False) -> list[NoteSummary]:

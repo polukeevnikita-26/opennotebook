@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from open_notebook.services.rag import GroundedDraft, _RESPONSE_BYTES, _SYSTEM
+from open_notebook.services.rag import Draft, GroundedDraft, _RESPONSE_BYTES, system_prompt
 from open_notebook.sources.base import SourceError
 
 
@@ -18,18 +18,18 @@ class CodexClient:
         self.model = f"codex/{model}" if model else "codex"
         self.timeout = timeout
 
-    def generate(self, prompt: str) -> GroundedDraft:
+    def generate(self, prompt: str, *, schema: type[Draft] = GroundedDraft) -> Draft:
         binary = shutil.which(self.binary)
         if binary is None:
             raise SourceError("codex_unavailable", "Codex CLI was not found. Install Codex and run codex login with ChatGPT.")
         with TemporaryDirectory(prefix="open-notebook-codex-") as temporary:
             root = Path(temporary)
-            schema, output = root / "schema.json", root / "answer.json"
-            schema.write_text(json.dumps(GroundedDraft.model_json_schema()), encoding="utf-8")
+            schema_path, output = root / "schema.json", root / "answer.json"
+            schema_path.write_text(json.dumps(schema.model_json_schema()), encoding="utf-8")
             args = [
                 binary, "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
                 "--sandbox", "read-only", "--color", "never",
-                "--output-schema", str(schema), "--output-last-message", str(output),
+                "--output-schema", str(schema_path), "--output-last-message", str(output),
                 "-c", 'forced_login_method="chatgpt"', "-c", "project_doc_max_bytes=0",
                 "-c", 'web_search="disabled"', "-c", "agents.enabled=false",
             ]
@@ -46,7 +46,7 @@ class CodexClient:
             env = {key: value for key, value in os.environ.items()
                    if key not in {"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"}}
             instructions = (
-                _SYSTEM + "\nReturn only the JSON matching the supplied schema. "
+                system_prompt(schema) + "\nReturn only the JSON matching the supplied schema. "
                 "Do not use tools, read files, or perform any other actions.\n\n" + prompt
             )
             with (root / "stderr.log").open("w+b") as errors:
@@ -79,6 +79,6 @@ class CodexClient:
             try:
                 if output.stat().st_size > _RESPONSE_BYTES:
                     raise SourceError("model_output_invalid", "The Codex response exceeds the size limit.")
-                return GroundedDraft.model_validate_json(output.read_bytes())
+                return schema.model_validate_json(output.read_bytes())
             except (OSError, ValueError) as exc:
                 raise SourceError("model_output_invalid", "Codex did not return valid structured claims.") from exc

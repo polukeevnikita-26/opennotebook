@@ -113,14 +113,15 @@
     $('builtin-connection').hidden = !c?.builtin;
     if (c?.builtin) {
       const subscription = c.id === 'chatgpt';
+      const localServer = c.id === 'llamacpp' ? 'llama.cpp' : 'Ollama';
       $('builtin-kind').textContent = subscription ? 'ПОДПИСКА CHATGPT' : 'ЛОКАЛЬНАЯ МОДЕЛЬ';
       $('builtin-name').textContent = c.name;
       $('builtin-description').textContent = subscription ?
         'Используйте действующую подписку ChatGPT через установленный Codex CLI. API-ключ OpenAI не нужен. Существующая авторизация сохранена.' :
-        'Ответы создаёт Ollama на вашем Mac. Вопрос и фрагменты обрабатываются локально.';
+        'Ответы создаёт ' + localServer + ' на сервере Open Notebook. Вопросы и источники обрабатываются локально.';
       $('builtin-model').textContent = 'Модель: ' + c.model;
       $('builtin-help').textContent = subscription ? 'Если вход ещё не выполнен, запустите в терминале: codex login. Лимиты определяются вашей подпиской.' :
-        'Ollama должен быть запущен, а модель загружена. Адрес: ' + c.base_url;
+        localServer + ' должен быть запущен с загруженной моделью. Адрес: ' + c.base_url;
     } else {
       $('connection-form-title').textContent = c ? 'Настройки подключения' : 'Новое подключение';
       $('provider-search').value = '';

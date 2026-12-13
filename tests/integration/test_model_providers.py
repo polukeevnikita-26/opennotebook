@@ -9,7 +9,7 @@ from open_notebook.api import create_app
 from open_notebook.config import Settings
 from open_notebook.services.providers import ConnectionInput, HTTPModel, ModelConnections
 from open_notebook.sources.base import SourceError
-from tests.integration.test_rag_api import QUESTION, QUOTE, _import_pdf, _notebook
+from tests.integration.test_rag_api import PROSE, QUESTION, QUOTE, _import_pdf, _notebook, prose_draft
 
 
 @pytest.fixture
@@ -20,10 +20,15 @@ def provider_server():
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             state['calls'].append((self.path, dict(self.headers), payload))
-            test = 'маяк' in json.dumps(payload, ensure_ascii=False)
-            draft = json.dumps({"claims": [{"text": "Маяк." if test else "К полудню.", "evidence_id": "E1",
-                                          "quote": "Нет такой цитаты." if state['bad_quote'] else
-                                          "В заметке записано слово: маяк." if test else QUOTE}]})
+            query = json.loads(payload.get('input') or (
+                payload['contents'][0]['parts'][0]['text'] if 'contents' in payload else payload['messages'][-1]['content']
+            ))
+            if 'proposed' in query:
+                draft = json.dumps({"supported": [1]})
+            elif any('маяк' in evidence['text'] for evidence in query['evidence']):
+                draft = json.dumps({"claims": [{"text": "Маяк.", "evidence_id": "E1", "quote": "В заметке записано слово: маяк."}]})
+            else:
+                draft = json.dumps(prose_draft(PROSE, ["E9" if state['bad_quote'] else "E1"]))
             if self.path.endswith('/chat/completions'):
                 result = {"choices": [{"message": {"content": draft}}]}
             elif self.path.endswith('/responses'):
@@ -76,7 +81,7 @@ def test_provider_protocols_use_real_http_and_verified_pdf_citations(tmp_path, p
         _import_pdf(client, notebook)
         answer = client.post(f'/api/notebooks/{notebook}/ask', json={'question': QUESTION})
         assert answer.status_code == 200, answer.text
-        assert answer.json()['answer'] == 'К полудню. [1]'
+        assert answer.json()['answer'] == f'{PROSE} [1]'
         assert answer.json()['model'] == 'deepseek/test-model'
         evidence, = answer.json()['citations']
         assert evidence['quote'] == QUOTE and evidence['citation']['page_number'] == 2
@@ -94,6 +99,21 @@ def test_provider_protocols_use_real_http_and_verified_pdf_citations(tmp_path, p
         failed = client.post(f'/api/notebooks/{notebook}/ask', json={'question': QUESTION})
         assert failed.status_code == 502 and failed.json()['detail']['details']['http_status'] == 401
         assert 'echoed-secret-key' not in failed.text and QUOTE not in failed.text
+
+
+def test_llamacpp_uses_local_schema_and_synthesizes(tmp_path, provider_server):
+    endpoint, state = provider_server
+    settings = Settings(data_dir=tmp_path, rag_backend="llamacpp", llamacpp_model="qwen3-test",
+                        llamacpp_port=int(endpoint.split(":")[-1].split("/")[0]))
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        notebook = _notebook(client)
+        _import_pdf(client, notebook)
+        response = client.post(f"/api/notebooks/{notebook}/ask", json={"question": QUESTION})
+        assert response.status_code == 200 and response.json()["answer"] == f"{PROSE} [1]"
+        assert response.json()["model"] == "llamacpp/qwen3-test"
+        assert [call[2]["response_format"]["schema"]["title"] for call in state["calls"]] == [
+            "SynthesisDraft", "SupportReview",
+        ]
 
 
 def test_connections_persist_redact_secrets_and_protect_endpoint_changes(tmp_path):

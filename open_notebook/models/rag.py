@@ -18,12 +18,14 @@ class Citation(BaseModel):
     sheet_name: str | None = None
     cell_range: str | None = None
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    context_segment_ids: list[str] = Field(default_factory=list)
 
 
 class SearchHit(BaseModel):
     excerpt: str
     segment_offset: int
     citation: Citation
+    event_context: bool = Field(default=False, exclude=True)
 
 
 class SearchResult(BaseModel):
@@ -47,7 +49,7 @@ class Evidence(BaseModel):
 
 
 class AnswerResult(BaseModel):
-    status: Literal["answered", "insufficient_evidence"]
+    status: Literal["answered", "insufficient_evidence", "conflicting_evidence"]
     answer: str | None = None
     model: str | None = None
     citations: list[Evidence] = Field(default_factory=list)

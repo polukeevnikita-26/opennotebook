@@ -3,7 +3,54 @@ const $ = id => document.getElementById(id);
 const state = { notebooks: [], sources: [], notebook: null, mode: 'ask', generation: 0, panelGeneration: 0, poll: null, panelTrigger: null };
 const statusLabels = {queued:'В очереди', processing:'Обрабатывается', ready:'Готов', failed:'Ошибка обработки'};
 const el = (tag, cls, text) => { const node=document.createElement(tag); if(cls) node.className=cls; if(text!==undefined) node.textContent=text; return node; };
-async function api(path, options={}) { const res=await fetch(path,options); if(!res.ok) { let detail; try { const body=await res.json(); detail=typeof body.detail==='string'?body.detail:body.detail?.message; } catch {} throw new Error(detail || `Ошибка сервера (${res.status})`); } return res.status===204?null:res.json(); }
+async function request(path, options = {}) {
+    const response = await fetch(path, options);
+    if (!response.ok) {
+        let detail;
+        try {
+            const body = await response.json();
+            detail = typeof body.detail === 'string' ? body.detail : body.detail?.message;
+        } catch { /* The preview gateway can return an HTML error page. */ }
+        const error = new Error(detail || `Ошибка сервера (${response.status})`);
+        error.status = response.status;
+        throw error;
+    }
+    return response;
+}
+async function api(path, options = {}) {
+    const response = await request(path, options);
+    return response.status === 204 ? null : response.json();
+}
+async function askFromSources(path, question) {
+    const response = await request(path, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'Accept': 'text/event-stream'},
+        body: JSON.stringify({question}),
+    });
+    if (!response.headers.get('Content-Type')?.includes('text/event-stream')) return response.json();
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let remaining = '';
+    try {
+        while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) throw new Error('Соединение прервалось до получения ответа. Повторите запрос.');
+            remaining += decoder.decode(chunk.value, {stream: true});
+            let newline;
+            while ((newline = remaining.indexOf('\n')) !== -1) {
+                const line = remaining.slice(0, newline);
+                remaining = remaining.slice(newline + 1);
+                if (!line.startsWith('data: ')) continue;
+                const message = JSON.parse(line.slice(6));
+                if (message.error) throw new Error(message.error.message);
+                return message.result;
+            }
+        }
+    } finally {
+        await reader.cancel().catch(() => {});
+    }
+}
 function setMessage(node,text){node.textContent=text||'';}
 function showSide(show){$('sidebar').classList.toggle('open',show); syncScrim();}
 function showDetail(show){$('detail').classList.toggle('open',show); syncScrim(); if(show) $('close-detail').focus(); else if(state.panelTrigger?.isConnected) state.panelTrigger.focus();}
@@ -20,9 +67,77 @@ const initialDetail = $('detail-content').cloneNode(true);
 function selectNotebook(id){try{if(id)localStorage.setItem('open-notebook.selected',id);else localStorage.removeItem('open-notebook.selected');}catch{}$('detail-content').replaceChildren(...Array.from(initialDetail.childNodes, node=>node.cloneNode(true)));state.generation++;state.panelGeneration++;clearTimeout(state.poll);state.notebook=id||null;state.sources=[];state.panelTrigger=null;$('detail').classList.remove('open');syncScrim();const notebook=state.notebooks.find(n=>n.id===id);$('notebook-title').textContent=notebook?.title||'Ваш блокнот';$('top-notebook').textContent=notebook?.title||'Ваше пространство для исследований';$('crumb').textContent=notebook?.title||'БЛОКНОТ';$('query').value='';$('submit-query').disabled=!id;setMessage($('source-message'),'');renderSources();empty();if(id)loadSources(id,state.generation);window.dispatchEvent(new CustomEvent('notebook-selected'));}
 async function loadNotebooks(selected){if(!selected){try{selected=localStorage.getItem('open-notebook.selected');}catch{}}let notebooks=await api('/api/notebooks?limit=1000');state.notebooks=notebooks;const select=$('notebook-select');select.replaceChildren();if(!notebooks.length){select.append(el('option','','Нет блокнотов'));select.disabled=true;selectNotebook(null);return;}select.disabled=false;for(const n of notebooks){const duplicate=notebooks.filter(item=>item.title===n.title).length>1;const option=el('option','',duplicate?`${n.title} · ${n.id.slice(0,8)}`:n.title);option.value=n.id;select.append(option);}const choice=notebooks.some(n=>n.id===selected)?selected:notebooks[0].id;select.value=choice;selectNotebook(choice);}
 function setMode(mode){state.mode=mode;state.generation++;$('submit-query').disabled=!state.notebook;clearTimeout(state.poll);if(state.notebook)loadSources(state.notebook,state.generation);for(const type of ['ask','search']){$(`tab-${type}`).classList.toggle('active',mode===type);$(`tab-${type}`).setAttribute('aria-selected',String(mode===type));} $('query-label').textContent=mode==='ask'?'ЗАДАЙТЕ ВОПРОС':'ПОИСК ПО МАТЕРИАЛАМ';$('query-hint').textContent=mode==='ask'?'Ответ на основе ваших источников':'Найдём совпадения в источниках';$('query-helper').textContent=mode==='ask'?'Ответ будет сопровождаться ссылками на источники':'Поиск работает по словам и фразам';$('submit-query').replaceChildren(document.createTextNode(mode==='ask'?'Получить ответ ':'Искать '),el('span','','↗'));$('query').placeholder=mode==='ask'?'О чём вы хотите узнать?':'Что найти в источниках?';$('query').maxLength=mode==='ask'?500:1000;empty();}
-function renderAnswer(data){let box=$('result');box.replaceChildren();if(data.status!=='answered'){box.append(el('div','empty-icon','⌕'),el('h2','','Недостаточно данных'),el('p','','В источниках не нашлось достаточно сведений для ответа.'));return;}box.append(el('div','result-heading','ОТВЕТ НА ОСНОВЕ ИСТОЧНИКОВ'));let p=el('p','answer');let text=data.answer||'';let citations=new Map(data.citations.map(c=>[String(c.marker),c]));let pattern=/\[(\d+)\]/g;let cursor=0,match;while((match=pattern.exec(text))){p.append(document.createTextNode(text.slice(cursor,match.index)));let evidence=citations.get(match[1]);if(evidence){let b=el('button','citation-button',match[0]);b.type='button';b.setAttribute('aria-label',`Открыть цитату ${match[1]}`);b.addEventListener('click',()=>openCitation(evidence,b));p.append(b);}else p.append(document.createTextNode(match[0]));cursor=pattern.lastIndex;}p.append(document.createTextNode(text.slice(cursor)));box.append(p);}
-function renderSearch(data){let box=$('result');box.replaceChildren();if(!data.hits.length){box.append(el('div','empty-icon','⌕'),el('h2','','Ничего не найдено'),el('p','','Попробуйте другие слова или добавьте источник.'));return;}box.append(el('div','result-heading',`НАЙДЕНО ФРАГМЕНТОВ: ${data.hits.length}`));for(const hit of data.hits){let c=hit.citation;let source=state.sources.find(s=>s.id===c.source_id);let button=el('button','hit');button.type='button';button.append(el('span','hit-title',source?.metadata?.filename || c.title),el('span','hit-location',formatLocation(c)),el('span','hit-excerpt',hit.excerpt));button.addEventListener('click',()=>openCitation({citation:{...c,title:source?.metadata?.filename||c.title},quote:hit.excerpt},button));box.append(button);}}
-$('query-form').addEventListener('submit',async e=>{e.preventDefault();let question=$('query').value.trim();if(!state.notebook||!question)return;const notebook=state.notebook,mode=state.mode,generation=++state.generation;clearTimeout(state.poll);loadSources(notebook,generation);$('submit-query').disabled=true;$('result').replaceChildren(el('div','result-heading',mode==='ask'?'ГОТОВИМ ОТВЕТ…':'ИЩЕМ В ИСТОЧНИКАХ…'),el('p','muted',mode==='ask'?'Модель изучает найденные фрагменты. Это может занять некоторое время.':'Проверяем материалы блокнота.'));try{const data=mode==='ask'?await api(`/api/notebooks/${notebook}/ask`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question})}):await api(`/api/notebooks/${notebook}/search?${new URLSearchParams({q:question})}`);if(generation!==state.generation||notebook!==state.notebook)return;if(mode==='ask')renderAnswer(data);else renderSearch(data);}catch(error){if(generation===state.generation){$('result').replaceChildren(el('div','result-heading','НЕ УДАЛОСЬ ВЫПОЛНИТЬ ЗАПРОС'),el('p','message',error.message));}}finally{if(generation===state.generation)$('submit-query').disabled=!state.notebook;}});
+function renderAnswer(data) {
+    const box = $('result');
+    box.replaceChildren();
+    if (data.status === 'insufficient_evidence') {
+        box.append(el('div', 'empty-icon', '⌕'), el('h2', '', 'Недостаточно данных'),
+            el('p', '', 'В источниках не нашлось достаточно сведений для ответа.'));
+        return;
+    }
+
+    const heading = data.status === 'conflicting_evidence' ? 'ИСТОЧНИКИ РАСХОДЯТСЯ' : 'ОТВЕТ НА ОСНОВЕ ИСТОЧНИКОВ';
+    box.append(el('div', 'result-heading', heading));
+    const citations = new Map(data.citations.map(citation => [String(citation.marker), citation]));
+    const response = el('article', 'answer');
+    for (const paragraph of data.answer.split(/\n{2,}/)) {
+        const line = el('p');
+        let cursor = 0;
+        for (const match of paragraph.matchAll(/\[(\d+)\]/g)) {
+            line.append(document.createTextNode(paragraph.slice(cursor, match.index)));
+            const evidence = citations.get(match[1]);
+            if (evidence) {
+                const button = el('button', 'citation-button', match[0]);
+                button.type = 'button';
+                button.setAttribute('aria-label', `Открыть цитату ${match[1]}`);
+                button.addEventListener('click', () => openCitation(evidence, button));
+                line.append(button);
+            } else {
+                line.append(document.createTextNode(match[0]));
+            }
+            cursor = match.index + match[0].length;
+        }
+        line.append(document.createTextNode(paragraph.slice(cursor)));
+        response.append(line);
+    }
+    box.append(response);
+}
+function renderSearch(data){let box=$('result');box.replaceChildren();
+    if(!data.hits.length){box.append(el('div','empty-icon','⌕'),el('h2','','Ничего не найдено'),el('p','','Попробуйте другие слова или добавьте источник.'));return;}box.append(el('div','result-heading',`НАЙДЕНО ФРАГМЕНТОВ: ${data.hits.length}`));for(const hit of data.hits){let c=hit.citation;let source=state.sources.find(s=>s.id===c.source_id);let button=el('button','hit');button.type='button';button.append(el('span','hit-title',source?.metadata?.filename || c.title),el('span','hit-location',formatLocation(c)),el('span','hit-excerpt',hit.excerpt));button.addEventListener('click',()=>openCitation({citation:{...c,title:source?.metadata?.filename||c.title},quote:hit.excerpt},button));box.append(button);}}
+$('query-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const question = $('query').value.trim();
+    if (!state.notebook || !question) return;
+
+    const notebook = state.notebook;
+    const mode = state.mode;
+    const generation = ++state.generation;
+    const searchPath = `/api/notebooks/${notebook}/search?${new URLSearchParams({q: question})}`;
+    const current = () => generation === state.generation && notebook === state.notebook;
+    clearTimeout(state.poll);
+    loadSources(notebook, generation);
+    $('submit-query').disabled = true;
+    $('result').replaceChildren(
+        el('div', 'result-heading', mode === 'ask' ? 'ГОТОВИМ ОТВЕТ…' : 'ИЩЕМ В ИСТОЧНИКАХ…'),
+        el('p', 'muted', mode === 'ask' ? 'Составляем ответ по материалам блокнота и проверяем ссылки.' : 'Проверяем материалы блокнота.'),
+    );
+    try {
+        const data = mode === 'ask'
+            ? await askFromSources(`/api/notebooks/${notebook}/ask`, question)
+            : await api(searchPath);
+        if (!current()) return;
+        if (mode === 'ask') renderAnswer(data);
+        else renderSearch(data);
+    } catch (error) {
+        if (!current()) return;
+        $('result').replaceChildren(
+            el('div', 'result-heading', mode === 'ask' ? 'НЕ УДАЛОСЬ ПОДГОТОВИТЬ ОТВЕТ' : 'НЕ УДАЛОСЬ ВЫПОЛНИТЬ ПОИСК'),
+            el('p', 'message', error.message),
+        );
+    } finally {
+        if (current()) $('submit-query').disabled = false;
+    }
+});
 $('tab-ask').onclick=()=>setMode('ask');$('tab-search').onclick=()=>setMode('search');$('notebook-select').onchange=e=>{selectNotebook(e.target.value);showSide(false);};$('new-notebook').onclick=()=>{$('create-form').hidden=false;$('new-title').focus();};$('cancel-create').onclick=()=>{$('create-form').hidden=true;$('new-notebook').focus();};$('create-form').onsubmit=async e=>{e.preventDefault();const title=$('new-title').value.trim();if(!title)return;try{let n=await api('/api/notebooks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title})});$('create-form').hidden=true;$('new-title').value='';await loadNotebooks(n.id);}catch(error){setMessage($('source-message'),error.message);}};
 $('upload-button').onclick=()=>$('file-input').click();$('file-input').onchange=async e=>{let file=e.target.files[0],notebook=state.notebook,generation=state.generation;if(!file||!notebook)return;setMessage($('source-message'),'Загружаем файл…');let form=new FormData();form.append('file',file);try{await api(`/api/notebooks/${notebook}/sources/file`,{method:'POST',body:form});if(generation===state.generation){setMessage($('source-message'),'Файл добавлен.');await loadSources(notebook,generation);}}catch(error){if(generation===state.generation)setMessage($('source-message'),error.message);}finally{e.target.value='';}};
 $('url-button').onclick=()=>{$('url-form').hidden=false;$('source-url').focus();};$('cancel-url').onclick=()=>{$('url-form').hidden=true;$('url-button').focus();};$('url-form').onsubmit=async e=>{e.preventDefault();let notebook=state.notebook,generation=state.generation;setMessage($('source-message'),'Добавляем ссылку…');try{await api(`/api/notebooks/${notebook}/sources/url`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('source-url').value})});if(generation===state.generation){$('url-form').hidden=true;$('source-url').value='';setMessage($('source-message'),'Ссылка добавлена.');await loadSources(notebook,generation);}}catch(error){if(generation===state.generation)setMessage($('source-message'),error.message);}};

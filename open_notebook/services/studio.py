@@ -6,11 +6,11 @@ from uuid import uuid4
 
 from sqlalchemy import func, select, update
 
-from open_notebook.models.rag import Citation, Evidence, SearchHit
+from open_notebook.models.rag import Evidence, SearchHit
 from open_notebook.models.studio import Note, NoteInput, NoteSummary, NoteUpdate, ResearchJob, ResearchReport, ReportSection
 from open_notebook.services.rag import _evidence_prompt
 from open_notebook.services.research import require_row
-from open_notebook.services.retrieval import citation_href
+from open_notebook.services.retrieval import segment_hit
 from open_notebook.sources.base import SourceError
 from open_notebook.storage.database import Database, NotebookRow, NoteRow, ResearchJobRow, SegmentRow, SourceRow, now
 
@@ -170,16 +170,6 @@ class Studio:
                 row.error = {"code": error.code, "message": str(error)}
                 row.stage, row.updated_at = str(error), now()
 
-    @staticmethod
-    def _hit(source, segment, offset=0):
-        location = {k: getattr(segment, k) for k in ("sequence_number", "section_title", "page_number",
-                    "timestamp_start", "timestamp_end", "sheet_name", "cell_range")}
-        citation = Citation(source_id=source.id, segment_id=segment.id, source_type=source.source_type,
-                            title=source.info.get("filename") or source.title, content_hash=source.content_hash,
-                            href=citation_href({**location, "source_id": source.id, "source_type": source.source_type,
-                                                "original_url": source.original_url}), metadata=segment.info, **location)
-        return SearchHit(excerpt=segment.text[offset:offset+700], segment_offset=offset, citation=citation)
-
     def _collect(self, job):
         """Mix per-source beginning/middle/end samples with topic-ranked local FTS hits."""
         sources, samples, total, hashes = [], [], 0, {}
@@ -197,9 +187,9 @@ class Studio:
                     segment = session.scalar(select(SegmentRow).where(SegmentRow.source_id == ident)
                                              .order_by(SegmentRow.sequence_number).offset(index).limit(1))
                     if segment and segment.text.strip():
-                        sample.append(self._hit(source, segment))
+                        sample.append(segment_hit(source, segment))
                         if len(segment.text) > 1400:
-                            sample.append(self._hit(source, segment, len(segment.text)//2))
+                            sample.append(segment_hit(source, segment, len(segment.text)//2))
                 samples.append(sample)
         hits = self.search.search(job.notebook_id, job.topic, 24, job.source_ids).hits
         # Give each selected source a first passage before filling with ranked matches.

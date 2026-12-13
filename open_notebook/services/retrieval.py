@@ -3,20 +3,15 @@ import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import bindparam, func, select, text
+from sqlalchemy.orm import load_only
 
 from open_notebook.models.rag import Citation, Evidence, SearchHit, SearchResult
+from open_notebook.services.query import (
+    DATE_NOISE, EVENT_START, UNCONFIRMED, dates, event_question, event_terms, keywords, times, word_stem, words,
+)
 from open_notebook.services.research import require_row
 from open_notebook.sources.base import SourceError
 from open_notebook.storage.database import Database, NotebookRow, SegmentRow, SourceRow
-
-_WORD = re.compile(r"[^\W_]+")
-_STOP_WORDS = set("""
-    a an and are as at be by can do does for from how i in is it of on or please tell that the
-    there this to was were what when where which who why will with would you
-    в во для за и из или как когда к на над о об от по под при про с со у что где кто
-    какой какая какое какие какому чем почему сколько был была были это ли мне
-    расскажи скажи можно узнать пожалуйста
-""".split())
 
 _MATCH = text("""
     WITH results AS MATERIALIZED (
@@ -41,12 +36,20 @@ _MATCH = text("""
      ORDER BY results.score, results.row_id
 """).bindparams(bindparam("source_ids", expanding=True))
 
+_START_MATCH = '"начало" OR "начинается" OR "состоится" OR "пройдёт" OR "пройдет" OR "starts" OR "begins" OR "takes place"'
+_LOCATION = ("sequence_number", "section_title", "page_number", "timestamp_start", "timestamp_end", "sheet_name", "cell_range")
+_SENTENCE = re.compile(r"\S.*?(?:[.!?](?=\s|$)|(?=\n|$))")
 
-def match_expression(query: str) -> str:
-    words = list(dict.fromkeys(_WORD.findall(query.casefold())))
-    keywords = [word for word in words if word not in _STOP_WORDS]
-    # The tokenizer only admits letter and number runs, so user text never becomes FTS operators.
-    return " OR ".join(f'"{word}"' for word in (keywords or words)[:24])
+
+def match_expression(query: str, *, all_terms: bool = False) -> str:
+    groups = []
+    for word in keywords(query) or list(dict.fromkeys(words(query)))[:24]:
+        root = word_stem(word)
+        if len(root) >= 4 and any("а" <= char <= "я" for char in word):
+            groups.append(f'("{word}" OR "{root}"*)' if root != word else f'"{root}"*')
+        else:
+            groups.append(f'"{word}"')
+    return (" AND " if all_terms else " OR ").join(dict.fromkeys(groups))
 
 
 def citation_href(row) -> str:
@@ -63,9 +66,113 @@ def citation_href(row) -> str:
     return href
 
 
+def segment_hit(source: SourceRow, segment: SegmentRow, offset: int = 0) -> SearchHit:
+    location = {field: getattr(segment, field) for field in _LOCATION}
+    address = {**location, "source_id": source.id, "source_type": source.source_type,
+               "original_url": source.original_url}
+    return SearchHit(excerpt=segment.text[offset:offset + 700], segment_offset=offset, citation=Citation(
+        source_id=source.id, segment_id=segment.id, source_type=source.source_type,
+        title=source.info.get("filename") or source.title, content_hash=source.content_hash,
+        href=citation_href(address), metadata=segment.info, **location,
+    ))
+
+
+def _bbox(info):
+    box = info.get("bbox")
+    if info.get("kind") in {"heading", "line"} and box and len(box) == 4:
+        return box
+    return None
+
+
+def _pdf_neighborhood(session, row, citation: Citation):
+    box = _bbox(citation.metadata)
+    if box is None or row["page_number"] is None:
+        return [], []
+    number = row["sequence_number"]
+    nearby = list(session.scalars(select(SegmentRow).where(
+        SegmentRow.source_id == row["source_id"], SegmentRow.page_number == row["page_number"],
+        SegmentRow.sequence_number.between(number - 16, number + 16),
+    ).order_by(SegmentRow.sequence_number)))
+    column = []
+    for segment in nearby:
+        other = _bbox(segment.info)
+        if other is None or abs(other[1] - box[1]) > 50:
+            continue
+        same_block = citation.metadata.get("block_index") is not None and (
+            citation.metadata["block_index"] == segment.info.get("block_index")
+        )
+        horizontal_overlap = min(box[2], other[2]) > max(box[0], other[0])
+        if horizontal_overlap and (same_block or abs(box[0] - other[0]) <= 35):
+            column.append(segment)
+    return column, nearby
+
+
+def _passage(parts, hit: SearchHit, *, complete: bool) -> SearchHit:
+    before = [part for part in parts if part.sequence_number < hit.citation.sequence_number]
+    after = [part for part in parts if part.sequence_number > hit.citation.sequence_number]
+    anchor = next((part for part in parts if part.id == hit.citation.segment_id), None)
+    if anchor is None:
+        return hit
+    window = before[-3:] + [anchor] + after[:3] if complete else before[-1:] + [anchor] + after[:1]
+    excerpt = "\n".join(part.text for part in window)
+    if len(window) < 2 or len(excerpt) > 600:
+        return hit
+    return SearchHit(excerpt=excerpt, segment_offset=0, citation=hit.citation.model_copy(
+        update={"context_segment_ids": [part.id for part in window]},
+    ))
+
+
+def _event_context(hit: SearchHit, terms: set[str], subject: set[str], nearby: str, page_match: bool, intent: str) -> bool:
+    excerpt = hit.excerpt
+    # The scheduling marker and value must occur together. In PDFs only the aligned
+    # passage is used as the quote. Other lines can identify the event, never its date.
+    if DATE_NOISE.search(excerpt) or UNCONFIRMED.search(excerpt) or not EVENT_START.search(excerpt):
+        return False
+    if (intent == "date" and not dates(excerpt)) or (intent == "time" and not times(excerpt)):
+        return False
+    nearby_terms = event_terms(nearby)
+    if not terms.intersection(nearby_terms) and (nearby_terms or not page_match):
+        return False
+    return subject.issubset({word_stem(word) for word in words(nearby)})
+
+
+def _schedule_hits(hit: SearchHit, terms: set[str], subject: set[str], nearby: str, page_match: bool, intent: str):
+    if hit.citation.source_type == "pdf":
+        if _event_context(hit, terms, subject, nearby, page_match, intent):
+            yield hit.model_copy(update={"event_context": True})
+        return
+    for sentence in _SENTENCE.finditer(hit.excerpt):
+        quote = sentence.group()
+        candidate = hit.model_copy(update={"excerpt": quote, "segment_offset": hit.segment_offset + sentence.start()})
+        if _event_context(candidate, terms, subject, quote, False, intent):
+            yield candidate.model_copy(update={"event_context": True})
+
+
 class NotebookSearch:
     def __init__(self, database: Database):
         self.database = database
+
+    def overview(self, notebook_id: str, limit: int) -> list[SearchHit]:
+        """Sample across sources first and then across each source for overview questions."""
+        with self.database.sessions() as session:
+            sources = session.scalars(select(SourceRow).options(load_only(
+                SourceRow.id, SourceRow.source_type, SourceRow.original_url, SourceRow.title,
+                SourceRow.content_hash, SourceRow.info,
+            )).where(
+                SourceRow.notebook_id == notebook_id, SourceRow.processing_status == "ready",
+                select(SegmentRow.id).where(SegmentRow.source_id == SourceRow.id).exists(),
+            ).order_by(SourceRow.imported_at, SourceRow.id).limit(limit)).all()
+            samples = []
+            for source in sources:
+                scope = select(SegmentRow).where(SegmentRow.source_id == source.id)
+                total = session.scalar(select(func.count()).select_from(SegmentRow).where(SegmentRow.source_id == source.id))
+                parts = []
+                for position in dict.fromkeys((0, total // 2, total - 1)):
+                    segment = session.scalar(scope.order_by(SegmentRow.sequence_number).offset(position).limit(1))
+                    if segment and segment.text.strip():
+                        parts.append(segment_hit(source, segment))
+                samples.append(parts)
+            return [parts[index] for index in range(3) for parts in samples if index < len(parts)][:limit]
 
     def search(self, notebook_id: str, query: str, limit: int, source_ids: list[str] | None = None) -> SearchResult:
         expression = match_expression(query)
@@ -73,43 +180,72 @@ class NotebookSearch:
             require_row(session, NotebookRow, notebook_id)
             if not expression:
                 return SearchResult(notebook_id=notebook_id, query=query, hits=[])
-            rows = session.execute(_MATCH, {"expression": expression, "notebook_id": notebook_id, "max_hits": limit,
-                                           "all_sources": int(source_ids is None), "source_ids": source_ids or []})
-            hits = []
-            for row in rows.mappings():
-                if row["segment_offset"] < 0 or not row["excerpt"].strip():
+            params = {"notebook_id": notebook_id, "max_hits": min(max(limit * 8, 24), 128),
+                      "all_sources": int(source_ids is None), "source_ids": source_ids or []}
+            rows = []
+            if len(keywords(query)) > 1:
+                rows.extend(session.execute(_MATCH, dict(params, expression=match_expression(query, all_terms=True),
+                                                        max_hits=min(limit * 3, 24))).mappings())
+            rows.extend(session.execute(_MATCH, dict(params, expression=expression)).mappings())
+            intent, subject = event_question(query)
+            terms = event_terms(query) if intent else set()
+            matched_pages = {
+                (row["source_id"], row["page_number"]) for row in rows
+                if row["page_number"] is not None and terms.intersection(event_terms(row["excerpt"]))
+            } if intent else set()
+            if intent:
+                rows += list(session.execute(_MATCH, dict(params, expression=_START_MATCH)).mappings())
+            roots = {word_stem(word) for word in keywords(query)}
+            candidates = []
+            seen_ids = set()
+            for row in rows:
+                if row["segment_id"] in seen_ids or row["segment_offset"] < 0 or not row["excerpt"].strip():
                     continue
-                location = {
-                    field: row[field] for field in Citation.model_fields if field not in {"href", "metadata"}
-                }
-                hits.append(SearchHit(
-                    excerpt=row["excerpt"], segment_offset=row["segment_offset"],
-                    citation=Citation(**location, href=citation_href(row), metadata=json.loads(row["metadata"])),
-                ))
+                seen_ids.add(row["segment_id"])
+                citation = Citation(**{field: row[field] for field in ("segment_id", "source_id", "source_type", "title", "content_hash", *_LOCATION)},
+                                    href=citation_href(row), metadata=json.loads(row["metadata"]))
+                hit = SearchHit(excerpt=row["excerpt"], segment_offset=row["segment_offset"], citation=citation)
+                nearby = []
+                if citation.source_type == "pdf":
+                    parts, nearby = _pdf_neighborhood(session, row, citation)
+                    hit = _passage(parts, hit, complete=bool(intent and EVENT_START.search(hit.excerpt)))
+                context = "\n".join(part.text for part in nearby) if nearby else hit.excerpt
+                page_match = (row["source_id"], row["page_number"]) in matched_pages
+                scheduled = list(_schedule_hits(hit, terms, subject, context, page_match, intent)) if intent else []
+                for candidate in scheduled or [hit]:
+                    excerpt_roots = {word_stem(word) for word in words(candidate.excerpt)}
+                    # Preserve FTS rank as the tie-breaker, using query coverage to demote incidental matches.
+                    candidates.append(((candidate.event_context, len(roots & excerpt_roots)), candidate))
+
+        hits = []
+        seen_passages = set()
+        for _, hit in sorted(candidates, key=lambda item: item[0], reverse=True):
+            key = " ".join(hit.excerpt.casefold().split())
+            if key in seen_passages:
+                continue
+            seen_passages.add(key)
+            hits.append(hit)
+            if len(hits) == limit:
+                break
         return SearchResult(notebook_id=notebook_id, query=query, hits=hits)
 
     def verify_evidence(self, notebook_id: str, citations: list[Evidence]) -> None:
-        """Verify that the cited text and its location still exist after generation."""
-        location = (
-            "sequence_number", "section_title", "page_number", "timestamp_start",
-            "timestamp_end", "sheet_name", "cell_range",
-        )
+        """Verify the cited quote and its original page or segment after generation."""
         with self.database.sessions() as session:
             for evidence in citations:
                 citation = evidence.citation
-                row = session.execute(
-                    select(
-                        func.substr(SegmentRow.text, evidence.segment_offset + 1, len(evidence.quote)).label("quote"),
-                        SourceRow.content_hash, SegmentRow.info.label("metadata"),
-                        *(getattr(SegmentRow, field) for field in location),
-                    )
-                    .join(SourceRow, SourceRow.id == SegmentRow.source_id)
-                    .where(
-                        SegmentRow.id == citation.segment_id,
-                        SourceRow.id == citation.source_id,
-                        SourceRow.notebook_id == notebook_id,
-                    )
-                ).mappings().one_or_none()
-                if (row is None or row["quote"] != evidence.quote
-                        or any(row[field] != getattr(citation, field) for field in (*location, "content_hash", "metadata"))):
+                ids = citation.context_segment_ids or [citation.segment_id]
+                rows = session.execute(select(
+                    SegmentRow.id, SegmentRow.text, SegmentRow.info.label("metadata"), SourceRow.content_hash,
+                    *(getattr(SegmentRow, field) for field in _LOCATION),
+                ).join(SourceRow, SourceRow.id == SegmentRow.source_id).where(
+                    SegmentRow.id.in_(ids), SourceRow.id == citation.source_id, SourceRow.notebook_id == notebook_id,
+                ).order_by(SegmentRow.sequence_number)).mappings().all()
+                anchor = next((row for row in rows if row["id"] == citation.segment_id), None)
+                passage = "\n".join(row["text"] for row in rows)
+                start = evidence.segment_offset
+                if (anchor is None or [row["id"] for row in rows] != ids
+                        or any(row["page_number"] != citation.page_number for row in rows)
+                        or any(anchor[field] != getattr(citation, field) for field in (*_LOCATION, "content_hash", "metadata"))
+                        or start < 0 or passage[start:start + len(evidence.quote)] != evidence.quote):
                     raise SourceError("evidence_changed", "Source evidence changed during generation. Ask the question again.")

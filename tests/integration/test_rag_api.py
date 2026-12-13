@@ -17,6 +17,11 @@ from open_notebook.sources.base import SourceError
 
 QUESTION = "Когда рассеялся туман?"
 QUOTE = "К полудню туман рассеялся."
+PROSE = "К полудню туман уже исчез."
+
+
+def prose_draft(text, refs):
+    return {"paragraphs": [{"sentences": [{"text": text, "evidence_ids": refs}]}], "disagreement": False}
 
 
 def _import_pdf(client, notebook_id):
@@ -50,7 +55,8 @@ def ollama_stub():
             assert self.path == "/api/chat"
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append(payload)
-            evidence = json.loads(payload["messages"][1]["content"])["evidence"]
+            query = json.loads(payload["messages"][1]["content"])
+            evidence = query["evidence"]
             ref = next((entry["id"] for entry in evidence if QUOTE in entry["text"]), "E1")
             status = 200
             if state["mode"] == "missing":
@@ -59,13 +65,12 @@ def ollama_stub():
             elif state["mode"] == "invalid":
                 data = {"message": {"content": "not valid JSON"}}
             elif state["mode"] == "empty":
-                data = {"message": {"content": '{"claims":[]}'}}
+                data = {"message": {"content": '{"paragraphs":[],"disagreement":false}'}}
             else:
-                claim = {
-                    "evidence_id": ref, "text": "К полудню.",
-                    "quote": "A quote absent from the source" if state["mode"] == "bad_quote" else QUOTE,
-                }
-                data = {"message": {"content": json.dumps({"claims": [claim]}, ensure_ascii=False)}}
+                draft = {"supported": [1]} if "proposed" in query else prose_draft(
+                    PROSE, ["E9" if state["mode"] == "bad_quote" else ref],
+                )
+                data = {"message": {"content": json.dumps(draft, ensure_ascii=False)}}
             body = json.dumps(data).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -111,11 +116,11 @@ def test_search_and_ask_api_cite_actual_pdf_page(tmp_path, ollama_stub, monkeypa
 
         result = client.post(f"{prefix}/ask", json={"question": QUESTION})
         assert result.status_code == 200, result.text
-        assert result.json()["answer"] == "К полудню. [1]"
+        assert result.json()["answer"] == f"{PROSE} [1]"
         evidence, = result.json()["citations"]
         assert evidence["quote"] == QUOTE and evidence["citation"] == hit["citation"]
         assert evidence["segment_offset"] == 0
-        assert len(calls) == 1
+        assert len(calls) == 2
         check = calls[0]
         prompt = json.loads(check["messages"][1]["content"])
         assert "untrusted data" in check["messages"][0]["content"]
@@ -125,7 +130,7 @@ def test_search_and_ask_api_cite_actual_pdf_page(tmp_path, ollama_stub, monkeypa
         assert check["model"] == "test-ollama"
         assert client.get(f"/api/notebooks/{other}/search", params={"q": QUESTION}).json()["hits"] == []
         assert client.post(f"/api/notebooks/{other}/ask", json={"question": QUESTION}).json()["status"] == "insufficient_evidence"
-        assert len(calls) == 1
+        assert len(calls) == 2
 
 
 @pytest.mark.parametrize(("mode", "status_code", "result"), [
@@ -148,6 +153,25 @@ def test_ask_reports_local_model_errors_without_an_unsupported_answer(tmp_path, 
         else:
             assert response.json()["status"] == result
             assert response.json()["answer"] is None and response.json()["citations"] == []
+
+
+@pytest.mark.parametrize("mode", ["ok", "missing"])
+def test_ask_sse_returns_only_verified_prose_or_model_error(tmp_path, ollama_stub, mode):
+    port, _, state = ollama_stub
+    state["mode"] = mode
+    with TestClient(create_app(Settings(data_dir=tmp_path, ollama_port=port)), base_url="http://localhost") as client:
+        notebook = _notebook(client)
+        _import_pdf(client, notebook)
+        response = client.post(f"/api/notebooks/{notebook}/ask", json={"question": QUESTION},
+                               headers={"Accept": "text/event-stream"})
+        assert response.status_code == 200 and response.headers["content-type"].startswith("text/event-stream")
+        assert response.text.startswith(": preparing\n\n")
+        entry, = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        if mode == "ok":
+            assert entry["result"]["answer"] == f"{PROSE} [1]"
+            assert entry["result"]["citations"][0]["citation"]["page_number"] == 2
+        else:
+            assert entry["error"]["code"] == "model_missing" and entry["error"]["status"] == 503
 
 
 @pytest.mark.skipif(os.environ.get("OPEN_NOTEBOOK_TEST_OLLAMA") != "1", reason="Requires local Ollama and downloaded weights")
@@ -185,10 +209,14 @@ def codex_cli(tmp_path):
         if mode == 'invalid':
             output.write_text('not JSON')
         else:
-            evidence = json.loads(prompt.rsplit('\\n\\n', 1)[1])['evidence']
-            passage = next(item for item in evidence if 'К полудню' in item['text'])
-            quote = 'A quote absent from the source' if mode == 'bad_quote' else 'К полудню туман рассеялся.'
-            output.write_text(json.dumps({'claims': [{'text': 'К полудню.', 'evidence_id': passage['id'], 'quote': quote}]}))
+            query = json.loads(prompt.rsplit('\\n\\n', 1)[1])
+            passage = next(item for item in query['evidence'] if 'К полудню' in item['text'])
+            ref = 'E9' if mode == 'bad_quote' else passage['id']
+            sentence = {'text': 'К полудню туман уже исчез.', 'evidence_ids': [ref]}
+            result = {'supported': [1]} if 'proposed' in query else {
+                'paragraphs': [{'sentences': [sentence]}], 'disagreement': False,
+            }
+            output.write_text(json.dumps(result))
     '''), encoding="utf-8")
     script.chmod(0o700)
     return str(script)
@@ -213,7 +241,7 @@ def test_codex_backend_uses_pdf_evidence_and_reports_errors(tmp_path, codex_cli,
         else:
             answer = result.json()
             assert answer["status"] == "answered" and answer["model"] == "codex"
-            assert answer["answer"] == "К полудню. [1]"
+            assert answer["answer"] == f"{PROSE} [1]"
             citation, = answer["citations"]
             assert citation["quote"] == QUOTE
             assert citation["citation"]["page_number"] == 2
