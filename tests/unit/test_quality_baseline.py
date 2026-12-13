@@ -114,7 +114,7 @@ def test_complete_context_is_bounded_and_never_partially_sent(library):
     engine.generate = generate
     NotebookAnswers(search, engine).ask(notebook.id, AskRequest(question="Какая температура?"))
     assert prompts and "18 градусов" in evidence_text(prompts[0]["evidence"])
-    assert all("source" not in entry for entry in prompts[0]["evidence"])
+    assert all(entry["source"] == "report.txt" for entry in prompts[0]["evidence"])
 
 
 def test_complete_context_does_not_send_unrelated_sources(library):
@@ -123,6 +123,46 @@ def test_complete_context_does_not_send_unrelated_sources(library):
     add_text(research, notebook, "one.txt", "Первый текст.")
     add_text(research, notebook, "two.txt", "Второй текст.")
     assert search.complete_context(notebook.id, 64000) is None
+
+
+def test_large_source_does_not_hide_another_source_and_identical_quotes(library):
+    research, search = library
+    notebook = research.create_notebook(NotebookFields(title="Сравнение"))
+    first = add_pdf(research, notebook, [["Температура воды: 18 градусов."]] * 140)
+    second = add_text(research, notebook, "second.txt", "Температура воды: 25 градусов.")
+    third = add_pdf(research, notebook, [["Температура воды: 25 градусов."], ["Другое наблюдение."]])
+    global_hits = search.search(notebook.id, "Сравни температуру воды в документах", 10).hits
+    assert second.id not in {hit.citation.source_id for hit in global_hits}
+    entries = capture_context(search, notebook.id, "Сравни температуру воды в документах")
+    assert {first.id, second.id, third.id} <= {entry["source_id"] for entry in entries}
+    assert any(entry.get("page") and entry["source_id"] == first.id for entry in entries)
+    assert sum("25 градусов" in entry["text"] for entry in entries) == 2
+
+
+def test_comparison_conflict_keeps_verified_citations_for_each_source(library):
+    research, search = library
+    notebook = research.create_notebook(NotebookFields(title="Сравнение"))
+    first = add_pdf(research, notebook, [["Температура воды: 18 градусов."]])
+    second = add_text(research, notebook, "second.txt", "Температура воды: 25 градусов.")
+
+    def generate(prompt, *, schema):
+        payload = json.loads(prompt)
+        if schema is SupportReview:
+            assert {entry["source_id"] for entry in payload["evidence"]} == {first.id, second.id}
+            return SupportReview(supported=[1, 2])
+        refs = {entry["source_id"]: entry["id"] for entry in payload["evidence"]}
+        return SynthesisDraft(paragraphs=[DraftParagraph(sentences=[
+            DraftSentence(text="Первый источник указывает 18 градусов.", evidence_ids=[refs[first.id]]),
+            DraftSentence(text="Второй источник указывает 25 градусов.", evidence_ids=[refs[second.id]]),
+        ])], disagreement=True)
+
+    result = NotebookAnswers(search, SimpleNamespace(model="stub", generate=generate)).ask(
+        notebook.id, AskRequest(question="Сравни температуру воды в документах"))
+    assert result.status == "conflicting_evidence"
+    assert {item.citation.source_id for item in result.citations} == {first.id, second.id}
+    pdf_citation = next(item for item in result.citations if item.citation.source_id == first.id)
+    assert pdf_citation.citation.page_number == 1
+    assert pdf_citation.citation.href.endswith("#page=1")
 
 
 @pytest.mark.parametrize(("url", "expected"), [

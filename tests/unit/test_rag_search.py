@@ -210,6 +210,7 @@ def test_ticket_passage_joins_aligned_lines_and_removes_duplicate_pages(tmp_path
             return SupportReview(supported=[1])
         assert json.loads(prompt)["evidence"] == [{
             "id": "E1", "text": "Event date: 2029-02-11\nStart time: 18:30", "kind": "event_schedule",
+            "source": "admission.pdf", "source_id": source.id, "page": 1,
         }]
         return _draft("The performance begins on 2029-02-11 at 18:30.")
 

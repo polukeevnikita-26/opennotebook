@@ -131,6 +131,17 @@ def _evidence_entry(ref: str, excerpt: str, question: str, *, schedule: bool = F
     return entry
 
 
+def _located_entry(ref: str, hit: SearchHit, question: str, *, schedule: bool = False) -> dict:
+    entry = _evidence_entry(ref, hit.excerpt, question, schedule=schedule)
+    entry["source"] = hit.citation.title
+    entry["source_id"] = hit.citation.source_id
+    if hit.citation.page_number is not None:
+        entry["page"] = hit.citation.page_number
+    if hit.citation.section_title:
+        entry["section"] = hit.citation.section_title
+    return entry
+
+
 class AnswerModel(Protocol):
     model: str
 
@@ -195,13 +206,13 @@ def _evidence_prompt(question: str, hits: list[SearchHit], max_bytes: int = _INP
         evidence_id = f"E{len(selected) + 1}"
         excerpt = hit.excerpt
         schedule = synthesis and hit.event_context
-        entry = _evidence_entry(evidence_id, excerpt, question, schedule=schedule)
+        entry = _located_entry(evidence_id, hit, question, schedule=schedule)
         prompt = encode(entries + [entry])
         if len(prompt.encode("utf-8")) > max_bytes:
             if entries:
                 continue
             excerpt = excerpt.encode("utf-8")[:250].decode("utf-8", errors="ignore")
-            entry = _evidence_entry(evidence_id, excerpt, question, schedule=schedule)
+            entry = _located_entry(evidence_id, hit.model_copy(update={"excerpt": excerpt}), question, schedule=schedule)
             if len(encode([entry]).encode("utf-8")) > max_bytes:
                 continue
         entries.append(entry)
@@ -216,10 +227,7 @@ def _complete_evidence_prompt(question: str, hits: list[SearchHit], max_bytes: i
     entries, selected = [], {}
     for hit in hits:
         ref = f"E{len(entries) + 1}"
-        entry = _evidence_entry(ref, hit.excerpt, question)
-        entry["source"] = hit.citation.title
-        if hit.citation.page_number is not None:
-            entry["page"] = hit.citation.page_number
+        entry = _located_entry(ref, hit, question)
         entries.append(entry)
         selected[ref] = hit
     payload = {"question": question, "evidence": entries}
@@ -249,7 +257,7 @@ def _verify_draft(engine: AnswerModel, question: str, selected: dict[str, Search
             proposed.append({"id": number, "text": sentence.text, "evidence_ids": refs})
             for ref in refs:
                 hit = selected[ref]
-                cited[ref] = _evidence_entry(ref, hit.excerpt, question, schedule=hit.event_context)
+                cited[ref] = _located_entry(ref, hit, question, schedule=hit.event_context)
     if not proposed:
         return set(), bool(number)
     payload = {"question": question, "evidence": list(cited.values()), "proposed": proposed}
@@ -297,17 +305,20 @@ class NotebookAnswers:
             size += encoded
         history.reverse()
         intent, _ = event_question(request.question)
-        result = self.search.search(notebook_id, request.question, max(8, request.top_k * 2))
+        result = self.search.search_across_sources(notebook_id, request.question, request.top_k)
         schedules = [hit for hit in result.hits if hit.event_context] if intent else []
         hits = result.hits
         if history and len(request.question.split()) <= 8:
             previous = next((item["content"] for item in reversed(history) if item["role"] == "user"), None)
             if previous:
-                related = self.search.search(notebook_id, previous[:500], max(8, request.top_k * 2))
+                related = self.search.search_across_sources(notebook_id, previous[:500], request.top_k)
                 hits = hits + related.hits
         if _OVERVIEW.search(request.question):
             samples = self.search.overview(notebook_id, request.top_k)
             hits = hits[:request.top_k // 2] + samples + hits[request.top_k // 2:]
+        if not intent and request.top_k > 1 and hits:
+            qualifications = self.search.find_qualifications(notebook_id, request.question, hits)
+            hits = hits[:1] + qualifications + hits[1:]
         # Include competing versions of a schedule even for a request with top_k=1.
         hits = schedules[:8] or _balanced_hits(hits, request.top_k)
         complete = None

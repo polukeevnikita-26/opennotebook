@@ -41,6 +41,16 @@ _MATCH = text("""
 _START_MATCH = '"начало" OR "начинается" OR "состоится" OR "пройдёт" OR "пройдет" OR "starts" OR "begins" OR "takes place"'
 _LOCATION = ("sequence_number", "section_title", "page_number", "timestamp_start", "timestamp_end", "sheet_name", "cell_range")
 _SENTENCE = re.compile(r"\S.*?(?:[.!?](?=\s|$)|(?=\n|$))")
+_QUALIFIER_MATCH = (
+    '"исключен"* OR "кроме" OR "за исключением" OR "ограничен"* OR '
+    '"запрещ"* OR "не допускается" OR "не применяется" OR "exception"* OR '
+    '"except"* OR "unless" OR "exclud"* OR "restrict"* OR "limitation"* OR "does not apply"'
+)
+_QUALIFIER = re.compile(
+    r"\b(?:исключени\w*|кроме|ограничени\w*|запрещ\w*|не допускается|не применяется|"
+    r"exceptions?\w*|except\w*|unless|exclud\w*|restrict\w*|limitations?\w*|does not apply)\b",
+    re.IGNORECASE,
+)
 _PAGE_REFERENCE = re.compile(
     r"\b(?:страниц(?:а|е|ы|у|ей|ах)?|стр\.?|page)\s*(?:№|#)?\s*(\d{1,4})\b"
     r"|\b(\d{1,4})(?:-?(?:й|я|ой|ей|й̆|яй))?\s+страниц(?:а|е|ы|у|ей|ах)?\b",
@@ -285,7 +295,8 @@ class NotebookSearch:
                 samples.append(parts)
             return [parts[index] for index in range(3) for parts in samples if index < len(parts)][:limit]
 
-    def search(self, notebook_id: str, query: str, limit: int, source_ids: list[str] | None = None) -> SearchResult:
+    def search(self, notebook_id: str, query: str, limit: int, source_ids: list[str] | None = None,
+               *, qualifiers_only: bool = False) -> SearchResult:
         search_query, requested_page = _query_page(query)
         expression = match_expression(search_query)
         with self.database.sessions() as session:
@@ -294,15 +305,18 @@ class NotebookSearch:
                 return SearchResult(notebook_id=notebook_id, query=query, hits=[])
             params = {"notebook_id": notebook_id, "max_hits": min(max(limit * 8, 24), 128), "page_number": requested_page,
                        "all_sources": int(source_ids is None), "source_ids": source_ids or []}
+            def constrained(value):
+                return f"({value}) AND ({_QUALIFIER_MATCH})" if qualifiers_only else value
+
             rows = []
             if len(keywords(search_query)) > 1:
-                rows.extend(session.execute(_MATCH, dict(params, expression=match_expression(search_query, all_terms=True),
+                rows.extend(session.execute(_MATCH, dict(params, expression=constrained(match_expression(search_query, all_terms=True)),
                                                         max_hits=min(limit * 3, 24))).mappings())
-            rows.extend(session.execute(_MATCH, dict(params, expression=expression)).mappings())
+            rows.extend(session.execute(_MATCH, dict(params, expression=constrained(expression))).mappings())
             fuzzy_terms = [word for word in keywords(search_query) if 5 <= len(word) <= 30][:6]
             if fuzzy_terms:
                 fuzzy_expression = " OR ".join(f'"{word[:3]}"*' for word in fuzzy_terms)
-                rows.extend(session.execute(_MATCH, dict(params, expression=fuzzy_expression)).mappings())
+                rows.extend(session.execute(_MATCH, dict(params, expression=constrained(fuzzy_expression))).mappings())
             intent, subject = event_question(query)
             terms = event_terms(query) if intent else set()
             matched_pages = {
@@ -331,13 +345,13 @@ class NotebookSearch:
                 for candidate in scheduled or [hit]:
                     # Preserve FTS rank as the tie-breaker, using query coverage to demote incidental matches.
                     score = _fuzzy_score(roots, candidate.excerpt)
-                    if score or candidate.event_context:
+                    if (score or candidate.event_context) and (not qualifiers_only or _QUALIFIER.search(candidate.excerpt)):
                         candidates.append(((candidate.event_context, score), candidate))
 
         hits = []
         seen_passages = set()
         for _, hit in sorted(candidates, key=lambda item: item[0], reverse=True):
-            key = " ".join(hit.excerpt.casefold().split())
+            key = (hit.citation.source_id, " ".join(hit.excerpt.casefold().split()))
             if key in seen_passages:
                 continue
             seen_passages.add(key)
@@ -345,6 +359,35 @@ class NotebookSearch:
             if len(hits) == limit:
                 break
         return SearchResult(notebook_id=notebook_id, query=query, hits=hits)
+
+    def search_across_sources(self, notebook_id: str, query: str, limit: int) -> SearchResult:
+        """Supplement global matches with independently searched, ready sources.
+
+        Bound the number of per-source searches. Sources without a lexical match
+        are not evidence and must not be added merely to fill a quota.
+        """
+        result = self.search(notebook_id, query, max(8, limit * 2))
+        with self.database.sessions() as session:
+            source_ids = list(session.scalars(select(SourceRow.id).where(
+                SourceRow.notebook_id == notebook_id, SourceRow.processing_status == "ready",
+            ).order_by(SourceRow.imported_at, SourceRow.id).limit(32)))
+        if len(source_ids) < 2:
+            return result
+        represented = {hit.citation.source_id for hit in result.hits}
+        additions = []
+        for source_id in source_ids:
+            if source_id not in represented:
+                additions.extend(self.search(notebook_id, query, 2, source_ids=[source_id]).hits)
+        # Preserve the best global hit, then introduce otherwise missing sources.
+        return result.model_copy(update={"hits": result.hits[:1] + additions + result.hits[1:]})
+
+    def find_qualifications(self, notebook_id: str, query: str, hits: list[SearchHit]) -> list[SearchHit]:
+        """Find topic-matching limitations in the already matched sources, bounded to eight."""
+        source_ids = list(dict.fromkeys(hit.citation.source_id for hit in hits))[:8]
+        found = []
+        for source_id in source_ids:
+            found.extend(self.search(notebook_id, query, 2, source_ids=[source_id], qualifiers_only=True).hits)
+        return found
 
     def verify_evidence(self, notebook_id: str, citations: list[Evidence]) -> None:
         """Verify the cited quote and its original page or segment after generation."""
