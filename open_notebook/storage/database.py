@@ -96,6 +96,15 @@ class NoteRow(Base):
     updated_at = Column(String, nullable=False)
 
 
+class ChatTurnRow(Base):
+    __tablename__ = "chat_turns"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    notebook_id = Column(ForeignKey("notebooks.id", ondelete="CASCADE"), nullable=False)
+    question = Column(Text, nullable=False)
+    result = Column(JSON, nullable=False)
+    created_at = Column(String, nullable=False)
+
+
 class ResearchJobRow(Base):
     __tablename__ = "research_jobs"
     id = Column(String(36), primary_key=True)

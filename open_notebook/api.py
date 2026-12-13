@@ -14,6 +14,7 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from sqlalchemy import select
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
@@ -21,21 +22,21 @@ from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from open_notebook.config import Settings
-from open_notebook.models.rag import AnswerResult, AskRequest, SearchResult
+from open_notebook.models.rag import AnswerResult, AskRequest, ChatImport, ChatTurnInput, SearchResult
 from open_notebook.models.studio import DeepResearchInput, Note, NoteInput, NoteSummary, NoteUpdate, ResearchJob
 from open_notebook.models.research import (
     ContentSegment, Notebook, NotebookFields, ProcessingStatus, SourceContent, SourceSummary,
 )
 from open_notebook.services.rag import NotebookAnswers
 from open_notebook.services.providers import ConnectionInput, ConnectionsView, ConnectionView, ModelConnections, provider_catalog
-from open_notebook.services.research import ResearchService
+from open_notebook.services.research import ResearchService, require_row
 from open_notebook.services.studio import Studio
 from open_notebook.services.retrieval import NotebookSearch
 from open_notebook.sources.base import SourceError
 from open_notebook.sources.registry import SourceExtractorRegistry, build_registry
 from open_notebook.storage.backup import NotebookBackup
 from open_notebook.storage.blobs import BlobStore
-from open_notebook.storage.database import Database, lock_data_directory
+from open_notebook.storage.database import ChatTurnRow, Database, NotebookRow, lock_data_directory, now
 
 Limit = Annotated[int, Query(ge=1, le=1000)]
 Offset = Annotated[int, Query(ge=0)]
@@ -290,6 +291,27 @@ def create_app(settings: Settings | None = None, registry: SourceExtractorRegist
         """Find matching passages with citations using the notebook's local full-text index."""
         return request.app.state.search.search(str(id), q, limit)
 
+    @app.get("/api/notebooks/{id}/chat", tags=["Chat"])
+    def list_chat(id: UUID, research: Research, response: Response) -> list[ChatTurnInput]:
+        response.headers["Cache-Control"] = "no-store"
+        with research.db.sessions() as session:
+            require_row(session, NotebookRow, str(id))
+            rows = session.scalars(select(ChatTurnRow).where(ChatTurnRow.notebook_id == str(id))
+                                   .order_by(ChatTurnRow.id)).all()
+            return [ChatTurnInput(question=row.question, data=AnswerResult.model_validate(row.result)) for row in rows]
+
+    @app.post("/api/notebooks/{id}/chat/import", tags=["Chat"], status_code=201)
+    def import_chat(id: UUID, payload: ChatImport, research: Research):
+        # Import browser history only into an empty server history; never overwrite it.
+        with research.db.write() as session:
+            require_row(session, NotebookRow, str(id))
+            if session.scalar(select(ChatTurnRow.id).where(ChatTurnRow.notebook_id == str(id)).limit(1)) is not None:
+                raise HTTPException(409, "Chat history already exists.")
+            for turn in payload.turns:
+                session.add(ChatTurnRow(notebook_id=str(id), question=turn.question,
+                                        result=turn.data.model_dump(mode="json"), created_at=now()))
+        return {"imported": len(payload.turns)}
+
     @app.post("/api/notebooks/{id}/ask", tags=["RAG"], response_model=AnswerResult, responses={
         200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}},
         409: {"description": "Cited source content changed during generation."},
@@ -301,11 +323,19 @@ def create_app(settings: Settings | None = None, registry: SourceExtractorRegist
         """Synthesize an answer with verified citations. SSE clients receive progress and the final result."""
         answers = request.app.state.answers
         engine = request.app.state.models.engine()
+        def generate():
+            result = answers.ask(str(id), payload, engine)
+            if payload.persist:
+                with request.app.state.research.db.write() as session:
+                    require_row(session, NotebookRow, str(id))
+                    session.add(ChatTurnRow(notebook_id=str(id), question=payload.question,
+                                            result=result.model_dump(mode="json"), created_at=now()))
+            return result
         if "text/event-stream" not in request.headers.get("accept", ""):
-            return answers.ask(str(id), payload, engine)
+            return generate()
 
         async def events():
-            work = asyncio.create_task(run_in_threadpool(answers.ask, str(id), payload, engine))
+            work = asyncio.create_task(run_in_threadpool(generate))
             try:
                 yield ": preparing\n\n"
                 while not work.done():

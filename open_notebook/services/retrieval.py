@@ -1,5 +1,6 @@
 import json
 import re
+from difflib import SequenceMatcher
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import bindparam, func, select, text
@@ -22,7 +23,8 @@ _MATCH = text("""
           JOIN content_segments AS segment ON segment.rowid = segment_search.rowid
           JOIN sources AS source ON source.id = segment.source_id
          WHERE segment_search MATCH :expression AND source.notebook_id = :notebook_id
-           AND (:all_sources = 1 OR source.id IN :source_ids)
+            AND (:all_sources = 1 OR source.id IN :source_ids)
+            AND (:page_number IS NULL OR segment.page_number = :page_number)
          ORDER BY score, segment.rowid
          LIMIT :max_hits
     )
@@ -39,6 +41,32 @@ _MATCH = text("""
 _START_MATCH = '"начало" OR "начинается" OR "состоится" OR "пройдёт" OR "пройдет" OR "starts" OR "begins" OR "takes place"'
 _LOCATION = ("sequence_number", "section_title", "page_number", "timestamp_start", "timestamp_end", "sheet_name", "cell_range")
 _SENTENCE = re.compile(r"\S.*?(?:[.!?](?=\s|$)|(?=\n|$))")
+_PAGE_REFERENCE = re.compile(
+    r"\b(?:страниц(?:а|е|ы|у|ей|ах)?|стр\.?|page)\s*(?:№|#)?\s*(\d{1,4})\b"
+    r"|\b(\d{1,4})(?:-?(?:й|я|ой|ей|й̆|яй))?\s+страниц(?:а|е|ы|у|ей|ах)?\b",
+    re.IGNORECASE,
+)
+
+
+def _query_page(query: str) -> tuple[str, int | None]:
+    matches = list(_PAGE_REFERENCE.finditer(query))
+    if len(matches) != 1:
+        return query, None
+    match = matches[0]
+    return (query[:match.start()] + " " + query[match.end():]).strip(), int(match.group(1) or match.group(2))
+
+
+def _fuzzy_score(roots: set[str], text: str) -> float:
+    """Conservative typo tolerance on bounded candidate text, not semantic matching."""
+    present = {word_stem(word) for word in words(text)[:120]}
+    score = float(len(roots & present))
+    for root in roots - present:
+        if len(root) < 5:
+            continue
+        if any(len(term) >= 5 and root[:3] == term[:3] and abs(len(root) - len(term)) <= 2
+               and SequenceMatcher(None, root, term, autojunk=False).ratio() >= .8 for term in present):
+            score += .8
+    return score
 
 
 def match_expression(query: str, *, all_terms: bool = False) -> str:
@@ -104,6 +132,33 @@ def _pdf_neighborhood(session, row, citation: Citation):
         horizontal_overlap = min(box[2], other[2]) > max(box[0], other[0])
         if horizontal_overlap and (same_block or abs(box[0] - other[0]) <= 35):
             column.append(segment)
+    # Pair a short label with its nearest numerical value on the same row.
+    # Refuse the pair when another label intervenes; ambiguous layouts are
+    # better left separate than turned into a misleading quotation.
+    anchor = next((segment for segment in nearby if segment.id == citation.segment_id), None)
+    if anchor and len(anchor.text) <= 100 and re.search(r"[^\W\d_]", anchor.text) and not re.search(r"\d", anchor.text):
+        middle = (box[1] + box[3]) / 2
+        candidates = []
+        for segment in nearby:
+            other = _bbox(segment.info)
+            if (other is None or other[0] < box[2] or other[0] - box[2] > 120
+                    or abs((other[1] + other[3]) / 2 - middle) > 6
+                    or not re.match(r"^\s*[$€£₽]?\s*\d", segment.text)):
+                continue
+            blocked = any(
+                (other_box := _bbox(item.info)) is not None
+                and box[2] < other_box[0] < other[0]
+                and abs((other_box[1] + other_box[3]) / 2 - middle) <= 6
+                and re.search(r"[^\W\d_]", item.text)
+                for item in nearby if item.id not in {anchor.id, segment.id}
+            )
+            if not blocked:
+                candidates.append(segment)
+        if candidates:
+            nearest = min(candidates, key=lambda item: _bbox(item.info)[0])
+            if nearest not in column:
+                column.append(nearest)
+                column.sort(key=lambda item: item.sequence_number)
     return column, nearby
 
 
@@ -152,6 +207,62 @@ class NotebookSearch:
     def __init__(self, database: Database):
         self.database = database
 
+    def complete_context(self, notebook_id: str, max_bytes: int) -> list[SearchHit] | None:
+        """Return all extracted text for one small, ready source, or fall back to search.
+
+        Every passage remains anchored to real segments on a single page. Limits
+        apply before text reaches a model, including exceptionally fragmented PDFs.
+        """
+        with self.database.sessions() as session:
+            require_row(session, NotebookRow, notebook_id)
+            sources = session.scalars(select(SourceRow).where(
+                SourceRow.notebook_id == notebook_id,
+            ).order_by(SourceRow.imported_at, SourceRow.id).limit(2)).all()
+            if len(sources) != 1 or sources[0].processing_status != "ready":
+                return None
+            source = sources[0]
+            segments = session.scalars(select(SegmentRow).where(
+                SegmentRow.source_id == source.id,
+            ).order_by(SegmentRow.sequence_number).limit(4001)).all()
+            if not segments or len(segments) > 4000:
+                return None
+            hits = []
+            group = []
+            group_size = 0
+            total = 0
+
+            def flush():
+                nonlocal group, group_size
+                if not group:
+                    return
+                anchor = segment_hit(source, group[0])
+                hits.append(anchor.model_copy(update={
+                    "excerpt": "\n".join(segment.text for segment in group),
+                    "citation": anchor.citation.model_copy(update={
+                        "context_segment_ids": [segment.id for segment in group],
+                    }),
+                }))
+                group, group_size = [], 0
+
+            for segment in segments:
+                if not segment.text.strip():
+                    continue
+                total += len(segment.text.encode("utf-8")) + 1
+                if total > max_bytes:
+                    return None
+                if len(segment.text) > 1000:
+                    flush()
+                    for offset in range(0, len(segment.text), 700):
+                        hits.append(segment_hit(source, segment, offset))
+                else:
+                    if group and (segment.page_number != group[-1].page_number
+                                  or group_size + len(segment.text) + 1 > 1000):
+                        flush()
+                    group.append(segment)
+                    group_size += len(segment.text) + 1
+            flush()
+            return hits or None
+
     def overview(self, notebook_id: str, limit: int) -> list[SearchHit]:
         """Sample across sources first and then across each source for overview questions."""
         with self.database.sessions() as session:
@@ -175,18 +286,23 @@ class NotebookSearch:
             return [parts[index] for index in range(3) for parts in samples if index < len(parts)][:limit]
 
     def search(self, notebook_id: str, query: str, limit: int, source_ids: list[str] | None = None) -> SearchResult:
-        expression = match_expression(query)
+        search_query, requested_page = _query_page(query)
+        expression = match_expression(search_query)
         with self.database.sessions() as session:
             require_row(session, NotebookRow, notebook_id)
             if not expression:
                 return SearchResult(notebook_id=notebook_id, query=query, hits=[])
-            params = {"notebook_id": notebook_id, "max_hits": min(max(limit * 8, 24), 128),
-                      "all_sources": int(source_ids is None), "source_ids": source_ids or []}
+            params = {"notebook_id": notebook_id, "max_hits": min(max(limit * 8, 24), 128), "page_number": requested_page,
+                       "all_sources": int(source_ids is None), "source_ids": source_ids or []}
             rows = []
-            if len(keywords(query)) > 1:
-                rows.extend(session.execute(_MATCH, dict(params, expression=match_expression(query, all_terms=True),
+            if len(keywords(search_query)) > 1:
+                rows.extend(session.execute(_MATCH, dict(params, expression=match_expression(search_query, all_terms=True),
                                                         max_hits=min(limit * 3, 24))).mappings())
             rows.extend(session.execute(_MATCH, dict(params, expression=expression)).mappings())
+            fuzzy_terms = [word for word in keywords(search_query) if 5 <= len(word) <= 30][:6]
+            if fuzzy_terms:
+                fuzzy_expression = " OR ".join(f'"{word[:3]}"*' for word in fuzzy_terms)
+                rows.extend(session.execute(_MATCH, dict(params, expression=fuzzy_expression)).mappings())
             intent, subject = event_question(query)
             terms = event_terms(query) if intent else set()
             matched_pages = {
@@ -195,7 +311,7 @@ class NotebookSearch:
             } if intent else set()
             if intent:
                 rows += list(session.execute(_MATCH, dict(params, expression=_START_MATCH)).mappings())
-            roots = {word_stem(word) for word in keywords(query)}
+            roots = {word_stem(word) for word in (keywords(search_query) or list(dict.fromkeys(words(search_query)))[:24])}
             candidates = []
             seen_ids = set()
             for row in rows:
@@ -213,9 +329,10 @@ class NotebookSearch:
                 page_match = (row["source_id"], row["page_number"]) in matched_pages
                 scheduled = list(_schedule_hits(hit, terms, subject, context, page_match, intent)) if intent else []
                 for candidate in scheduled or [hit]:
-                    excerpt_roots = {word_stem(word) for word in words(candidate.excerpt)}
                     # Preserve FTS rank as the tie-breaker, using query coverage to demote incidental matches.
-                    candidates.append(((candidate.event_context, len(roots & excerpt_roots)), candidate))
+                    score = _fuzzy_score(roots, candidate.excerpt)
+                    if score or candidate.event_context:
+                        candidates.append(((candidate.event_context, score), candidate))
 
         hits = []
         seen_passages = set()

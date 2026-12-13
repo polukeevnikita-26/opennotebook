@@ -133,6 +133,34 @@ def test_search_and_ask_api_cite_actual_pdf_page(tmp_path, ollama_stub, monkeypa
         assert len(calls) == 2
 
 
+def test_chat_is_persisted_isolated_and_import_never_overwrites(tmp_path, ollama_stub):
+    port, calls, _ = ollama_stub
+    settings = Settings(data_dir=tmp_path, ollama_port=port)
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        notebook = _notebook(client)
+        other = _notebook(client, "Separate")
+        _import_pdf(client, notebook)
+        prefix = f"/api/notebooks/{notebook}"
+        old = {"question": "Старый вопрос", "data": {"status": "insufficient_evidence", "citations": []}}
+        imported = client.post(f"{prefix}/chat/import", json={"turns": [old]})
+        assert imported.status_code == 201
+        assert client.post(f"{prefix}/chat/import", json={"turns": [old]}).status_code == 409
+        assert client.get(f"/api/notebooks/{other}/chat").json() == []
+        history = [{"role": "user", "content": "Где был туман?"}]
+        response = client.post(f"{prefix}/ask", json={"question": QUESTION, "history": history, "persist": True})
+        assert response.status_code == 200
+        prompt = json.loads(calls[-2]["messages"][1]["content"])
+        assert prompt["history"] == history
+        turns = client.get(f"{prefix}/chat").json()
+        assert [turn["question"] for turn in turns] == ["Старый вопрос", QUESTION]
+        assert turns[1]["data"]["answer"] == f"{PROSE} [1]"
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        turns = client.get(f"/api/notebooks/{notebook}/chat").json()
+        assert len(turns) == 2
+        assert client.delete(f"/api/notebooks/{notebook}?confirm=true").status_code == 204
+        assert client.get(f"/api/notebooks/{notebook}/chat").status_code == 404
+
+
 @pytest.mark.parametrize(("mode", "status_code", "result"), [
     ("bad_quote", 502, "model_citation_invalid"),
     ("invalid", 502, "model_output_invalid"),

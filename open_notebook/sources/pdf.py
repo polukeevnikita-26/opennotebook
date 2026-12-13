@@ -43,10 +43,8 @@ class PdfExtractor(BaseSourceExtractor):
                 layout = page.get_text("dict", flags=flags, sort=True)
                 characters = sum(len(span["text"].strip()) for block in layout["blocks"]
                                  for line in block.get("lines", []) for span in line["spans"])
-                scanned = characters < 24 and any(
-                    abs(pymupdf.Rect(image["bbox"]) & page.rect) >= abs(page.rect) * 0.35
-                    for image in page.get_image_info()
-                )
+                image_areas = [abs(pymupdf.Rect(image["bbox"]) & page.rect) for image in page.get_image_info()]
+                scanned = characters < 24 and any(area >= abs(page.rect) * 0.35 for area in image_areas)
                 ocr_used = False
                 if scanned and self.ocr:
                     try:
@@ -60,14 +58,19 @@ class PdfExtractor(BaseSourceExtractor):
                         warnings.append({"page": index, "code": "ocr_failed", "message": str(exc)[:300]})
                 elif scanned:
                     warnings.append({"page": index, "code": "ocr_disabled"})
+                elif characters >= 24 and any(area >= abs(page.rect) * 0.10 for area in image_areas):
+                    warnings.append({"page": index, "code": "image_content_unchecked"})
 
                 page_tables = []
                 if not scanned:
                     try:
-                        page_tables = [
+                        detected_tables = [
                             {"page_number": index, "bbox": list(table.bbox), "rows": table.extract()}
                             for table in page.find_tables().tables
                         ]
+                        page_tables = [table for table in detected_tables if _reliable_table(table, page.rect)]
+                        if len(page_tables) != len(detected_tables):
+                            warnings.append({"page": index, "code": "table_detection_uncertain"})
                     except (RuntimeError, ValueError) as exc:
                         warnings.append({"page": index, "code": "table_detection_failed", "message": str(exc)[:300]})
                 tables.extend(page_tables)
@@ -81,6 +84,20 @@ class PdfExtractor(BaseSourceExtractor):
             author=metadata.get("author") or None, tables=tables,
             metadata={"pdf": metadata, "page_count": len(pages), "scanned_pages": scanned_pages, "warnings": warnings},
         )
+
+
+def _reliable_table(table, page_rect):
+    """Reject obvious layout-as-table detections rather than discard page text."""
+    rows = table["rows"]
+    if len(rows) < 2:
+        return False
+    columns = max((len(row) for row in rows), default=0)
+    if columns < 2 or columns > 12:
+        return False
+    filled = sum(bool(str(cell).strip()) for row in rows for cell in row if cell is not None)
+    if filled < 4 or filled / (len(rows) * columns) < 0.4:
+        return False
+    return abs(pymupdf.Rect(table["bbox"]) & page_rect) < abs(page_rect) * 0.65
 
 
 def _page_segments(layout, tables, page_number, section, ocr_used, segments):

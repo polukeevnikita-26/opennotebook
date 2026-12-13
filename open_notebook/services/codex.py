@@ -12,6 +12,10 @@ from open_notebook.sources.base import SourceError
 
 
 class CodexClient:
+    # Conservative UTF-8 prompt budget; models with unknown context sizes keep
+    # the smaller legacy retrieval path rather than assuming a large window.
+    full_context_bytes = 64000
+
     def __init__(self, binary: str = "codex", model: str | None = None, timeout: float = 120):
         self.binary = binary
         self.selected_model = model

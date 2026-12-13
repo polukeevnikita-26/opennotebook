@@ -1,5 +1,6 @@
 """Local model connections and bounded HTTP adapters for grounded answers."""
 import json
+import ipaddress
 import os
 import tempfile
 from pathlib import Path
@@ -109,6 +110,15 @@ class HTTPModel:
         self.connection = connection
         self.model = f"{connection['provider_id']}/{connection['model']}"
         self.local_schema = local_schema
+        host = urlsplit(connection["base_url"]).hostname or ""
+        try:
+            local = ipaddress.ip_address(host).is_private
+        except ValueError:
+            local = host.casefold() == "localhost" or host.casefold().endswith(".localhost")
+        # Provider tokenizers and actual model windows are not known here.
+        # A conservative byte budget leaves room for instructions and output
+        # under the requested 500k-token ceiling; it is not a token counter.
+        self.full_context_bytes = 480_000 if not local and not local_schema else 0
 
     def generate(self, prompt: str, *, schema: type[Draft] = GroundedDraft) -> Draft:
         c = self.connection

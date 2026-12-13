@@ -34,11 +34,19 @@ class SearchResult(BaseModel):
     hits: list[SearchHit]
 
 
+class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
 class AskRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     question: str = Field(min_length=1, max_length=500)
     top_k: int = Field(default=5, ge=1, le=8)
+    history: list[ChatMessage] = Field(default_factory=list, max_length=8)
+    persist: bool = False
 
 
 class Evidence(BaseModel):
@@ -53,3 +61,14 @@ class AnswerResult(BaseModel):
     answer: str | None = None
     model: str | None = None
     citations: list[Evidence] = Field(default_factory=list)
+
+
+class ChatTurnInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    question: str = Field(min_length=1, max_length=500)
+    data: AnswerResult
+
+
+class ChatImport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    turns: list[ChatTurnInput] = Field(max_length=500)
